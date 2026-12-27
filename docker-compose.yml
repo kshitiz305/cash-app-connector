@@ -25,6 +25,7 @@ services:
   # Optional: inspect the simulated NetSuite API over HTTP on :8100
   # docker compose --profile demo up
   mock-netsuite:
+    build: .
     image: stuut-cash-app-adapter:latest
     profiles: ["demo"]
     environment:
@@ -34,7 +35,8 @@ services:
       - mock_netsuite_state:/state
     ports:
       - "8100:8100"
-    command: ["python", "mock_netsuite/server.py"]
+    # The image entrypoint is adapter.py, so replace it for the mock server.
+    entrypoint: ["python", "mock_netsuite/server.py"]
 
 volumes:
   adapter_state:

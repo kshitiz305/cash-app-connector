@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .config import ConfigError
 from .retry import TransientError, with_retry
 
 
@@ -38,10 +39,20 @@ def _fetch_remote(cfg: Any, env: Mapping[str, str]) -> list[RawFile]:
     username = env.get("SFTP_USERNAME")
     password = env.get("SFTP_PASSWORD")
     key_path = env.get("SFTP_PRIVATE_KEY_PATH")
+    known_hosts_path = (env.get("SFTP_KNOWN_HOSTS_PATH") or "").strip()
+    if not known_hosts_path:
+        raise ConfigError(
+            "SFTP_KNOWN_HOSTS_PATH is required for remote SFTP: set it to the path of a "
+            "known_hosts file that holds the server host key"
+        )
+    if not Path(known_hosts_path).is_file():
+        raise ConfigError(f"SFTP known_hosts file not found: {known_hosts_path}")
 
     def list_and_read() -> list[RawFile]:
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.load_host_keys(known_hosts_path)
+        # Reject any server key that is not pinned in the known_hosts file.
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
         connect_kwargs: dict[str, Any] = {"timeout": 20, "banner_timeout": 20}
         if key_path:
             connect_kwargs["key_filename"] = key_path
@@ -66,7 +77,13 @@ def _fetch_remote(cfg: Any, env: Mapping[str, str]) -> list[RawFile]:
                 return files
             finally:
                 sftp.close()
+        except paramiko.BadHostKeyException as exc:
+            raise ConfigError(f"SFTP host key mismatch for {host}: {exc}") from exc
         except paramiko.SSHException as exc:
+            if "not found in known_hosts" in str(exc):
+                raise ConfigError(
+                    f"SFTP host key for {host}:{port} is not in {known_hosts_path}: {exc}"
+                ) from exc
             raise TransientError(f"SFTP error: {exc}") from exc
         except OSError as exc:
             raise TransientError(f"SFTP connection error: {exc}") from exc

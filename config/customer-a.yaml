@@ -1,0 +1,22 @@
+customer_id: bishop-lifting
+erp_type: netsuite
+realm_id: "{{NETSUITE_REALM_ID}}"
+sftp_host: "{{SFTP_HOST}}"
+sftp_directory: "/inbound/payments/"
+file_pattern: "payment_*.csv"
+matching_rules:
+  tolerance_pct: 2.0
+  enabled_strategies:
+    - exact_invoice_reference
+    - fuzzy_customer_amount
+    - remittance_notes_regex
+field_mappings:
+  payment_date: paid_at
+  amount: amount_usd
+  customer_name: payer_name
+  invoice_reference: invoice_number
+  remittance_notes: notes
+exception_routing:
+  slack_webhook: "{{SLACK_WEBHOOK_URL}}"
+  create_stuut_dispute: true
+sync_schedule: "0 6 * * *"  # daily 6 AM

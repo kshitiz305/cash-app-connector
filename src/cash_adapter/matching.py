@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import Any, Optional
@@ -44,6 +44,14 @@ class OpenInvoice:
 
 
 @dataclass
+class Allocation:
+    invoice_number: str
+    invoice_id: str
+    amount_applied: float
+    difference: float
+
+
+@dataclass
 class MatchResult:
     matched: bool = False
     invoice_number: Optional[str] = None
@@ -54,6 +62,8 @@ class MatchResult:
     difference: float = 0.0
     reason: str = ""
     detail: str = ""
+    allocations: list[Allocation] = field(default_factory=list)
+    leftover: float = 0.0
 
 
 class MatchingEngine:
@@ -70,8 +80,30 @@ class MatchingEngine:
             normalize_invoice_ref(inv.invoice_number): inv for inv in invoices
         }
 
+    def open_invoices(self) -> list[OpenInvoice]:
+        """Snapshot of invoices that still have a balance after matches so far."""
+        snapshot: list[OpenInvoice] = []
+        for invoice in self.invoices.values():
+            balance = self._balance(invoice)
+            if balance > 0:
+                snapshot.append(
+                    OpenInvoice(
+                        invoice.invoice_id,
+                        invoice.invoice_number,
+                        invoice.customer_name,
+                        float(balance),
+                        invoice.currency,
+                    )
+                )
+        return snapshot
+
     def match(self, payment: dict) -> MatchResult:
         notes: list[str] = []
+        if self.rules.allow_multi_invoice:
+            result, note = self._match_multi(payment)
+            if result is not None:
+                return result
+            notes.append(note)
         for strategy in self.rules.enabled_strategies:
             if strategy == "exact_invoice_reference":
                 result, note = self._match_exact(payment)
@@ -104,6 +136,104 @@ class MatchingEngine:
             amount_applied=float(amount),
             difference=float(difference),
             detail=detail,
+            allocations=[
+                Allocation(
+                    invoice_number=invoice.invoice_number,
+                    invoice_id=invoice.invoice_id,
+                    amount_applied=float(amount),
+                    difference=float(difference),
+                )
+            ],
+        )
+
+    # --------------------------------------------------- multi-invoice
+    def _candidate_refs(self, payment: dict) -> list[str]:
+        """Invoice references in the payment: invoice_number tokens first, then notes regex hits."""
+        refs: list[str] = []
+        seen: set[str] = set()
+
+        def add(ref: str) -> None:
+            norm = normalize_invoice_ref(ref)
+            if norm and norm not in seen:
+                seen.add(norm)
+                refs.append(ref.strip())
+
+        for token in re.split(r"[,;/\s]+", payment.get("invoice_number") or ""):
+            add(token)
+        notes = payment.get("notes") or ""
+        if notes.strip():
+            for rule in self.rules.remittance_patterns:
+                for match in re.finditer(rule["pattern"], notes):
+                    group = rule.get("invoice_group", 1)
+                    if group and match.lastindex and group <= match.lastindex and match.group(group):
+                        ref = match.group(group)
+                        prefix = rule.get("invoice_prefix")
+                        if prefix and not ref.upper().startswith(prefix.upper()):
+                            ref = prefix + ref
+                        add(ref)
+                    elif rule.get("invoice_reference"):
+                        add(rule["invoice_reference"])
+        return refs
+
+    def _match_multi(self, payment: dict) -> tuple[Optional[MatchResult], str]:
+        """Apply one payment across two or more referenced open invoices, in reference order."""
+        refs = self._candidate_refs(payment)
+        if len(refs) < 2:
+            return None, "multi: fewer than two invoice references"
+        invoices: list[OpenInvoice] = []
+        for ref in refs:
+            invoice = self._invoices_by_norm.get(normalize_invoice_ref(ref))
+            if invoice is not None and self._balance(invoice) > 0 and invoice not in invoices:
+                invoices.append(invoice)
+        if len(invoices) < 2:
+            return None, "multi: fewer than two referenced invoices are open"
+
+        amount = _money(payment["amount_usd"])
+        if amount <= 0:
+            return None, "multi: payment amount must be positive"
+        remaining = amount
+        total_due = Decimal("0.00")
+        allocations: list[Allocation] = []
+        for invoice in invoices:
+            if remaining <= 0:
+                break
+            balance = self._balance(invoice)
+            total_due += balance
+            applied = min(remaining, balance)
+            remaining -= applied
+            self.balances[invoice.invoice_number] = balance - applied
+            allocations.append(
+                Allocation(
+                    invoice_number=invoice.invoice_number,
+                    invoice_id=invoice.invoice_id,
+                    amount_applied=float(applied),
+                    difference=float(applied - balance),
+                )
+            )
+
+        tolerance_amount = total_due * Decimal(str(self.rules.tolerance_pct)) / Decimal("100")
+        applied_total = amount - remaining
+        # An overpayment inside tolerance is written off; anything above goes to DLQ / exception.
+        leftover = remaining if remaining > tolerance_amount else Decimal("0.00")
+        detail = f"allocated ${applied_total:.2f} across {len(allocations)} of {len(invoices)} referenced open invoices"
+        if Decimal("0.00") < remaining <= tolerance_amount:
+            detail += f"; ${remaining:.2f} overpayment within {self.rules.tolerance_pct}% tolerance"
+        if leftover > 0:
+            detail += f"; ${leftover:.2f} leftover routed to {self.rules.leftover_action}"
+        return (
+            MatchResult(
+                matched=True,
+                invoice_number=", ".join(a.invoice_number for a in allocations),
+                invoice_id=allocations[0].invoice_id,
+                strategy="multi_invoice",
+                confidence=1.0 if leftover == 0 else 0.9,
+                amount_applied=float(applied_total),
+                difference=float(amount - total_due),
+                detail=detail,
+                allocations=allocations,
+                leftover=float(leftover),
+            ),
+            "",
         )
 
     # --------------------------------------------------------- strategies

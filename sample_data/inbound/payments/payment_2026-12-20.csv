@@ -6,3 +6,4 @@ payment_date,amount,customer_name,invoice_reference,payment_method,remittance_no
 2026-12-18,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001
 not-a-date,abc,Bishop Lifting Products,BL-1004,ACH,Bad row
 2026-12-20,2200.00,Bishop Lifting Products,BL-1004,ACH,Final payment
+2026-12-20,6000.00,Bishop Lifting Products,"BL-1007, BL-1008",ACH,Lump sum for two invoices

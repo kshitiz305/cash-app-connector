@@ -14,6 +14,8 @@ matching_rules:
     - fuzzy_customer_amount
   fuzzy_name_threshold: 0.9
   max_match_attempts: 2
+  allow_multi_invoice: true          # several refs in InvoiceRef can settle several invoices
+  leftover_action: dlq               # leftover above tolerance stays in the DLQ
   remittance_patterns: []          # this customer does not use remittance regexes
 field_mappings:
   PaymentDate: paid_at

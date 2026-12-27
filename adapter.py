@@ -7,6 +7,7 @@ Commands:
   python adapter.py reconcile       --customer customer-a --write-back
   python adapter.py eval            --customer customer-a
   python adapter.py config-validate --customer customer-a
+  python adapter.py close-dlq       --customer customer-a --payment-id <id> --note "..."
   python adapter.py daemon          --customer customer-a
 """
 
@@ -65,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--customer", required=True, help="config file stem (customer-a) or customer_id (bishop-lifting)")
         p.add_argument("--config-dir", default=os.environ.get("CONFIG_DIR", str(ROOT / "config")), help="directory with per-customer YAML files")
 
-    for name in ("ingest", "match", "reconcile", "eval", "config-validate", "daemon"):
+    for name in ("ingest", "match", "reconcile", "eval", "config-validate", "daemon", "close-dlq"):
         p = sub.add_parser(name)
         add_common(p)
         if name == "reconcile":
@@ -73,6 +74,9 @@ def main(argv: list[str] | None = None) -> int:
         if name == "daemon":
             p.add_argument("--no-run-now", action="store_true", help="wait for the first scheduled run instead of running at start")
             p.add_argument("--no-write-back", action="store_true", help="run reconciliation without ERP write-back")
+        if name == "close-dlq":
+            p.add_argument("--payment-id", action="append", required=True, help="DLQ payment_id to close after review; repeat the flag for several rows")
+            p.add_argument("--note", default=None, help="short review note stored as the resolution")
 
     args = parser.parse_args(argv)
     _load_dotenv(ROOT / ".env")
@@ -135,6 +139,18 @@ def main(argv: list[str] | None = None) -> int:
                 "totals": report["totals"],
             }))
             return 0
+
+        if args.command == "close-dlq":
+            store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
+            closed: list[dict] = []
+            failed: list[dict] = []
+            for payment_id in args.payment_id:
+                try:
+                    closed.append(store.close_dlq(cfg.customer_id, payment_id, args.note))
+                except ValueError as exc:
+                    failed.append({"payment_id": payment_id, "error": str(exc)})
+            print(json.dumps({"command": "close-dlq", **_customer(cfg, config_name), "closed": closed, "failed": failed}))
+            return 0 if not failed else 2
 
         if args.command == "eval":
             report = eval_run(cfg, env, config_name, logger=logger)

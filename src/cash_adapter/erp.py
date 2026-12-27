@@ -112,9 +112,8 @@ class NetSuiteHttpClient:
 
     # ---------------------------------------------------------- requests
     def _request(self, method: str, path: str, params: Optional[dict] = None, json_body: Optional[dict] = None) -> dict:
-        token = self._get_token()
-
         def call() -> dict:
+            token = self._get_token()
             response = self.session.request(
                 method,
                 f"{self.base_url}{path}",
@@ -123,6 +122,11 @@ class NetSuiteHttpClient:
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
                 timeout=30,
             )
+            if response.status_code == 401 and self._access_token:
+                # The cached token was rejected: clear it so the next attempt fetches a fresh one.
+                self._access_token = None
+                self._expires_at = 0.0
+                raise TransientError("NetSuite HTTP 401; refreshing token")
             if response.status_code == 429 or response.status_code >= 500:
                 raise TransientError(f"NetSuite HTTP {response.status_code}", response.status_code)
             if response.status_code >= 400:

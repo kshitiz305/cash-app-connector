@@ -6,6 +6,7 @@ A YAML file per customer in CONFIG_DIR (``config/``). Values written as
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from .schema import INTERNAL_FIELDS, REQUIRED_MAPPINGS
 
 ENV_PATTERN = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
 STRATEGIES = ("exact_invoice_reference", "fuzzy_customer_amount", "remittance_notes_regex")
+LEFTOVER_ACTIONS = ("dlq", "exception")
 ERP_TYPES = ("netsuite", "sap", "quickbooks")
 
 
@@ -34,6 +36,8 @@ class MatchingRules:
     fuzzy_name_threshold: float = 0.85
     max_match_attempts: int = 3
     remittance_patterns: list[dict] = field(default_factory=list)
+    allow_multi_invoice: bool = False
+    leftover_action: str = "dlq"
 
 
 @dataclass
@@ -45,7 +49,6 @@ class ExceptionRouting:
 
 @dataclass
 class CustomerConfig:
-    config_name: str
     customer_id: str
     erp_type: str
     realm_id: Optional[str]
@@ -57,33 +60,19 @@ class CustomerConfig:
     field_mappings: dict[str, str]
     exception_routing: ExceptionRouting
     sync_schedule: str
-    raw: dict = field(default_factory=dict)
 
 
-def _resolve_placeholders(value: Any, env: Mapping[str, str], missing: list[str]) -> Any:
+def _resolve_placeholders(value: Any, env: Mapping[str, str]) -> Any:
     if isinstance(value, str):
         match = ENV_PATTERN.fullmatch(value.strip())
         if match:
-            name = match.group(1)
-            resolved = env.get(name)
-            if resolved is None or resolved == "":
-                missing.append(name)
-                return None
-            return resolved
-
-        def repl(mm: re.Match[str]) -> str:
-            name = mm.group(1)
-            resolved = env.get(name)
-            if resolved is None or resolved == "":
-                missing.append(name)
-                return ""
-            return resolved
-
-        return ENV_PATTERN.sub(repl, value)
+            resolved = env.get(match.group(1))
+            return resolved if resolved else None
+        return ENV_PATTERN.sub(lambda mm: env.get(mm.group(1)) or "", value)
     if isinstance(value, list):
-        return [_resolve_placeholders(item, env, missing) for item in value]
+        return [_resolve_placeholders(item, env) for item in value]
     if isinstance(value, dict):
-        return {key: _resolve_placeholders(item, env, missing) for key, item in value.items()}
+        return {key: _resolve_placeholders(item, env) for key, item in value.items()}
     return value
 
 
@@ -114,8 +103,7 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
     if not isinstance(raw, dict):
         return None, ["config root must be a mapping"]
 
-    missing: list[str] = []
-    data = _resolve_placeholders(raw, env, missing)
+    data = _resolve_placeholders(raw, env)
 
     customer_id = data.get("customer_id")
     if not isinstance(customer_id, str) or not customer_id.strip():
@@ -150,7 +138,7 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
         raw_rules = {}
     else:
         tolerance = raw_rules.get("tolerance_pct")
-        if not isinstance(tolerance, (int, float)) or isinstance(tolerance, bool) or tolerance < 0:
+        if not isinstance(tolerance, (int, float)) or isinstance(tolerance, bool) or not math.isfinite(tolerance) or tolerance < 0:
             issues.append("matching_rules.tolerance_pct must be a number >= 0")
         else:
             rules.tolerance_pct = float(tolerance)
@@ -165,7 +153,7 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
             rules.enabled_strategies = [s for s in strategies if s in STRATEGIES]
 
         threshold = raw_rules.get("fuzzy_name_threshold", 0.85)
-        if not isinstance(threshold, (int, float)) or not 0 < float(threshold) <= 1:
+        if not isinstance(threshold, (int, float)) or isinstance(threshold, bool) or not 0 < float(threshold) <= 1:
             issues.append("matching_rules.fuzzy_name_threshold must be a number in (0, 1]")
         else:
             rules.fuzzy_name_threshold = float(threshold)
@@ -186,7 +174,7 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
                 issues.append(f"matching_rules.remittance_patterns[{i}] needs a 'pattern' string")
                 continue
             try:
-                re.compile(item["pattern"])
+                compiled = re.compile(item["pattern"])
             except re.error as exc:
                 issues.append(f"matching_rules.remittance_patterns[{i}].pattern is not a valid regex: {exc}")
                 continue
@@ -194,19 +182,39 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
             if not isinstance(group, int) or isinstance(group, bool) or group < 0:
                 issues.append(f"matching_rules.remittance_patterns[{i}].invoice_group must be an integer >= 0")
                 continue
+            if group > compiled.groups:
+                issues.append(f"matching_rules.remittance_patterns[{i}].invoice_group {group} is out of range (pattern has {compiled.groups} capture groups)")
+                continue
             prefix = item.get("invoice_prefix")
             if prefix is not None and not isinstance(prefix, str):
                 issues.append(f"matching_rules.remittance_patterns[{i}].invoice_prefix must be a string")
                 continue
+            fixed_reference = item.get("invoice_reference")
+            fixed_reference = fixed_reference.strip() if isinstance(fixed_reference, str) else ""
+            if group == 0 and not fixed_reference:
+                issues.append(f"matching_rules.remittance_patterns[{i}] needs invoice_group >= 1 or invoice_reference")
+                continue
             entry = {"pattern": item["pattern"], "invoice_group": group}
             if prefix:
                 entry["invoice_prefix"] = prefix
-            if isinstance(item.get("invoice_reference"), str) and item["invoice_reference"].strip():
-                entry["invoice_reference"] = item["invoice_reference"].strip()
+            if fixed_reference:
+                entry["invoice_reference"] = fixed_reference
             clean_patterns.append(entry)
         rules.remittance_patterns = clean_patterns
         if "remittance_notes_regex" in rules.enabled_strategies and not clean_patterns:
             issues.append("matching_rules.remittance_patterns must contain at least one regex when remittance_notes_regex is enabled")
+
+        multi = raw_rules.get("allow_multi_invoice", False)
+        if not isinstance(multi, bool):
+            issues.append("matching_rules.allow_multi_invoice must be true or false")
+        else:
+            rules.allow_multi_invoice = multi
+
+        leftover = raw_rules.get("leftover_action", "dlq")
+        if leftover not in LEFTOVER_ACTIONS:
+            issues.append(f"matching_rules.leftover_action must be one of {', '.join(LEFTOVER_ACTIONS)} (got {leftover!r})")
+        else:
+            rules.leftover_action = leftover
 
     # --- field_mappings ---
     raw_mappings = data.get("field_mappings")
@@ -256,7 +264,6 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
         return None, issues
 
     cfg = CustomerConfig(
-        config_name=path.stem,
         customer_id=customer_id.strip(),
         erp_type=erp_type,
         realm_id=realm_id if isinstance(realm_id, str) else None,
@@ -268,7 +275,6 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
         field_mappings=mappings,
         exception_routing=routing,
         sync_schedule=sync_schedule,
-        raw=raw,
     )
     return cfg, []
 
@@ -296,8 +302,3 @@ def load_config(path: os.PathLike | str, env: Optional[Mapping[str, str]] = None
     if issues or cfg is None:
         raise ConfigError(f"invalid config {Path(path).name}", issues)
     return cfg
-
-
-def load_customer(config_dir: os.PathLike | str, customer: str, env: Optional[Mapping[str, str]] = None) -> tuple[CustomerConfig, Path]:
-    path = find_config_path(config_dir, customer)
-    return load_config(path, env), path

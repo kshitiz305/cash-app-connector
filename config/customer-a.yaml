@@ -12,6 +12,8 @@ matching_rules:
     - remittance_notes_regex
   fuzzy_name_threshold: 0.85
   max_match_attempts: 3
+  allow_multi_invoice: true          # one payment can cover several referenced invoices
+  leftover_action: exception         # leftover above tolerance becomes an exception record
   remittance_patterns:
     - pattern: "(?i)\\b(BL-\\d{4})\\b"
       invoice_group: 1

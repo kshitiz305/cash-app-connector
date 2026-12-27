@@ -95,8 +95,11 @@ class MockBackend:
     ) -> dict:
         with self._lock:
             for existing in self._data["applications"]:
-                if existing.get("payment_id") == payment_id:
-                    return dict(existing)  # idempotent: same payment is only applied once
+                if (
+                    existing.get("payment_id") == payment_id
+                    and str(existing.get("invoice_number", "")).upper() == str(invoice_number).upper()
+                ):
+                    return dict(existing)  # idempotent: same payment is only applied once per invoice
             invoice = None
             for candidate in self._data["invoices"].get(customer_id, []):
                 if str(candidate.get("invoice_number", "")).upper() == str(invoice_number).upper():

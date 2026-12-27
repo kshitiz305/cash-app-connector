@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import tempfile
-from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -31,6 +31,29 @@ def _payment_from_row(row: Any) -> dict:
         "invoice_number": row["invoice_number"] or "",
         "payment_method": row["payment_method"] or "",
         "notes": row["notes"] or "",
+    }
+
+
+def _match_entry(payment: dict, result: Any, *, payment_id: Optional[str] = None) -> dict:
+    return {
+        "payment_id": payment_id or payment["payment_id"],
+        "payer_name": payment["payer_name"],
+        "paid_at": payment["paid_at"],
+        "amount_usd": payment["amount_usd"],
+        "invoice_number": result.invoice_number,
+        "strategy": result.strategy,
+        "confidence": result.confidence,
+        "difference": result.difference,
+        "detail": result.detail,
+        "allocations": [
+            {
+                "invoice_number": a.invoice_number,
+                "amount_applied": a.amount_applied,
+                "difference": a.difference,
+            }
+            for a in result.allocations
+        ],
+        "leftover": result.leftover,
     }
 
 
@@ -78,6 +101,11 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
     invoices = erp.get_open_invoices(cfg.customer_id)
     engine = MatchingEngine(cfg, invoices)
     pending = store.pending_payments(cfg.customer_id)
+    prior_leftovers = [
+        row
+        for row in store.get_dlq(cfg.customer_id)
+        if row["payment_id"].endswith(":leftover") and row["status"] in ("open", "dead_letter")
+    ]
     summary: dict[str, Any] = {
         "attempted": 0,
         "matched": 0,
@@ -87,6 +115,10 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
         "open_invoices": len(invoices),
         "matched_payments": [],
         "unmatched_payments": [],
+        "leftovers": 0,
+        "leftover_payments": [],
+        "leftovers_retried": 0,
+        "leftovers_recovered": 0,
     }
     for row in pending:
         payment = _payment_from_row(row)
@@ -96,20 +128,40 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
             store.mark_matched(cfg.customer_id, payment["payment_id"], result)
             summary["matched"] += 1
             summary["by_strategy"][result.strategy] = summary["by_strategy"].get(result.strategy, 0) + 1
-            summary["matched_payments"].append({
-                "payment_id": payment["payment_id"],
-                "payer_name": payment["payer_name"],
-                "paid_at": payment["paid_at"],
-                "amount_usd": payment["amount_usd"],
-                "invoice_number": result.invoice_number,
-                "strategy": result.strategy,
-                "confidence": result.confidence,
-                "difference": result.difference,
-                "detail": result.detail,
-            })
+            summary["matched_payments"].append(_match_entry(payment, result))
             logger.info("payment matched", extra={"event": "match.matched", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "invoice_number": result.invoice_number, "strategy": result.strategy, "confidence": result.confidence})
+            if result.leftover > 0:
+                leftover_id = f"{payment['payment_id']}:leftover"
+                action = cfg.matching_rules.leftover_action
+                reason = (
+                    f"leftover of ${result.leftover:.2f} after covering {result.invoice_number}; "
+                    f"action={action}"
+                )
+                leftover_payload = dict(
+                    payment,
+                    amount_usd=result.leftover,
+                    kind="leftover",
+                    action=action,
+                    source_payment_id=payment["payment_id"],
+                )
+                store.record_leftover(cfg.customer_id, leftover_id, row["source_file"], json.dumps(leftover_payload), reason)
+                summary["leftovers"] += 1
+                summary["leftover_payments"].append({
+                    "payment_id": leftover_id,
+                    "source_payment_id": payment["payment_id"],
+                    "kind": "leftover",
+                    "payer_name": payment["payer_name"],
+                    "paid_at": payment["paid_at"],
+                    "amount_usd": result.leftover,
+                    "invoice_number": result.invoice_number,
+                    "reason": reason,
+                    "action": action,
+                    "dlq_status": "open",
+                    "attempts": 1,
+                })
+                logger.warning("leftover amount routed", extra={"event": "match.leftover", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "leftover_payment_id": leftover_id, "amount_usd": result.leftover, "action": action})
         else:
-            dlq_status = store.mark_unmatched(
+            dlq_status, attempts = store.mark_unmatched(
                 cfg.customer_id,
                 payment["payment_id"],
                 row["source_file"],
@@ -128,10 +180,51 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
                 "invoice_number": payment["invoice_number"],
                 "reason": result.reason,
                 "dlq_status": dlq_status,
-                "attempts": store.get_dlq_attempts(payment["payment_id"]),
+                "attempts": attempts,
             })
             logger.warning("payment unmatched; sent to DLQ", extra={"event": "match.unmatched", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "reason": result.reason, "dlq_status": dlq_status})
-    logger.info("match finished", extra={"event": "match.summary", "customer_id": cfg.customer_id, "attempted": summary["attempted"], "matched": summary["matched"], "unmatched": summary["unmatched"], "by_strategy": summary["by_strategy"]})
+
+    # Retry leftovers that were already in the DLQ before this run. Use single-invoice
+    # matching only, so a retry cannot create a second leftover.
+    if prior_leftovers:
+        retry_cfg = replace(cfg, matching_rules=replace(cfg.matching_rules, allow_multi_invoice=False))
+        retry_engine = MatchingEngine(retry_cfg, engine.open_invoices())
+        for row in prior_leftovers:
+            try:
+                payload = json.loads(row["payload"])
+                source_payment_id = str(
+                    payload.get("source_payment_id") or row["payment_id"].removesuffix(":leftover")
+                )
+                leftover_payment = {
+                    "payment_id": source_payment_id,
+                    "paid_at": payload.get("paid_at", ""),
+                    "amount_usd": float(payload.get("amount_usd", 0.0)),
+                    "payer_name": payload.get("payer_name", ""),
+                    "invoice_number": payload.get("invoice_number", "") or "",
+                    "payment_method": payload.get("payment_method", "") or "",
+                    "notes": payload.get("notes", "") or "",
+                }
+            except (ValueError, TypeError, AttributeError) as exc:
+                logger.error("cannot read leftover DLQ payload", extra={"event": "match.leftover_retry_error", "customer_id": cfg.customer_id, "leftover_payment_id": row["payment_id"], "error": str(exc)})
+                continue
+            result = retry_engine.match(leftover_payment)
+            summary["leftovers_retried"] += 1
+            if result.matched:
+                store.mark_leftover_recovered(cfg.customer_id, row["payment_id"], source_payment_id, result)
+                summary["matched"] += 1
+                summary["leftovers_recovered"] += 1
+                summary["by_strategy"][result.strategy] = summary["by_strategy"].get(result.strategy, 0) + 1
+                entry = _match_entry(leftover_payment, result, payment_id=source_payment_id)
+                entry.update({"leftover_payment_id": row["payment_id"], "recovered": True})
+                summary["matched_payments"].append(entry)
+                logger.info("leftover recovered", extra={"event": "match.leftover_recovered", "customer_id": cfg.customer_id, "leftover_payment_id": row["payment_id"], "payment_id": source_payment_id, "invoice_number": result.invoice_number, "strategy": result.strategy})
+            else:
+                dlq_status, attempts = store.retry_leftover_unmatched(
+                    cfg.customer_id, row["payment_id"], result.reason, cfg.matching_rules.max_match_attempts
+                )
+                logger.warning("leftover still unmatched; kept in DLQ", extra={"event": "match.leftover_retry", "customer_id": cfg.customer_id, "leftover_payment_id": row["payment_id"], "reason": result.reason, "dlq_status": dlq_status, "attempts": attempts})
+
+    logger.info("match finished", extra={"event": "match.summary", "customer_id": cfg.customer_id, "attempted": summary["attempted"], "matched": summary["matched"], "unmatched": summary["unmatched"], "by_strategy": summary["by_strategy"], "leftovers_retried": summary["leftovers_retried"], "leftovers_recovered": summary["leftovers_recovered"]})
     return summary
 
 
@@ -165,36 +258,61 @@ def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logge
 
 
 def route_unmatched(cfg: Any, store: Storage, erp: Any, env: Mapping[str, str], match_summary: dict, logger: logging.Logger) -> dict:
-    """Create exception records for unmatched amounts and notify the routing channels."""
-    unmatched = match_summary.get("unmatched_payments", [])
-    created = 0
+    """Create exception records for new unmatched amounts (and exception-routed leftovers), then notify once per exception."""
+    items = list(match_summary.get("unmatched_payments", []))
+    # Read exception-routed leftovers from the DLQ so earlier runs are included.
+    # Skip recovered and closed rows: they no longer need an exception.
+    for row in store.get_dlq(cfg.customer_id):
+        if not row["payment_id"].endswith(":leftover"):
+            continue
+        if row["status"] not in ("open", "dead_letter"):
+            continue
+        payload = json.loads(row["payload"])
+        if payload.get("action") != "exception":
+            continue
+        items.append({
+            "payment_id": row["payment_id"],
+            "source_payment_id": payload.get("source_payment_id", ""),
+            "kind": "leftover",
+            "payer_name": payload.get("payer_name", ""),
+            "paid_at": payload.get("paid_at", ""),
+            "amount_usd": float(payload.get("amount_usd", 0.0)),
+            "invoice_number": payload.get("invoice_number", ""),
+            "reason": row["reason"],
+            "action": "exception",
+            "dlq_status": row["status"],
+            "attempts": row["attempts"],
+        })
     routing = cfg.exception_routing
-    for item in unmatched:
+    created_items: list[dict] = []
+    for item in items:
         if store.exception_exists(item["payment_id"]):
             continue
         payload = dict(item)
         routed_to: list[str] = []
-        exception_id = f"LOCAL-{item['payment_id'][-8:]}"
+        exception_id = f"LOCAL-{item['payment_id'].replace(':', '-')}"
         if routing.create_stuut_dispute:
             try:
                 record = erp.create_exception(cfg.customer_id, payload)
                 exception_id = str(record.get("exception_id", exception_id))
                 routed_to.append("stuut_dispute")
             except Exception as exc:  # noqa: BLE001
+                # Do not record locally, so the next run retries the ERP exception.
                 logger.error("could not create Stuut dispute record", extra={"event": "exception.error", "customer_id": cfg.customer_id, "payment_id": item["payment_id"], "error": str(exc)})
+                continue
         if not routed_to:
             routed_to.append("local_only")
         store.record_exception(exception_id, cfg.customer_id, item["payment_id"], json.dumps(payload), ",".join(routed_to))
-        created += 1
+        created_items.append(item)
         logger.warning("exception record created", extra={"event": "exception.created", "customer_id": cfg.customer_id, "exception_id": exception_id, "payment_id": item["payment_id"], "routed_to": routed_to})
 
     channels: list[str] = []
-    if unmatched and (routing.slack_webhook or routing.email):
+    if created_items and (routing.slack_webhook or routing.email):
         lines = [
             f"Cash application exception: {cfg.customer_id}",
-            f"Unmatched payments this run: {len(unmatched)}",
+            f"New unmatched payments: {len(created_items)}",
         ]
-        for item in unmatched:
+        for item in created_items:
             lines.append(
                 f"- {item['paid_at']} | {item['payer_name']} | ${item['amount_usd']:.2f} | ref={item['invoice_number'] or '-'} | {item['dlq_status']} | {item['reason']}"
             )
@@ -203,7 +321,7 @@ def route_unmatched(cfg: Any, store: Storage, erp: Any, env: Mapping[str, str], 
             channels.append("slack")
         if routing.email and notify.send_email(env, routing.email, f"[Stuut] Unmatched payments - {cfg.customer_id}", text, logger=logger):
             channels.append("email")
-    return {"exceptions_created": created, "channels": channels}
+    return {"exceptions_created": len(created_items), "channels": channels}
 
 
 # ------------------------------------------------------------------ reconcile
@@ -240,11 +358,12 @@ def reconcile(
         "config": config_name,
         "run_at": run_at,
         "ingest": ingest_summary,
-        "match": {k: v for k, v in match_summary.items() if k not in ("matched_payments", "unmatched_payments")},
+        "match": {k: v for k, v in match_summary.items() if k not in ("matched_payments", "unmatched_payments", "leftover_payments")},
         "write_back": write_back_summary,
         "summary": {
             "matched": match_summary["matched"],
             "unmatched": match_summary["unmatched"],
+            "leftovers": match_summary["leftovers"],
             "exceptions": routing_summary["exceptions_created"],
             "duplicates": ingest_summary["duplicates"],
             "rejected": ingest_summary["rejected"],
@@ -252,12 +371,14 @@ def reconcile(
         "channels": routing_summary["channels"],
         "matched_payments": match_summary["matched_payments"],
         "unmatched_payments": match_summary["unmatched_payments"],
+        "leftover_payments": match_summary["leftover_payments"],
         "dlq": [
             {
                 "payment_id": row["payment_id"],
                 "status": row["status"],
                 "attempts": row["attempts"],
                 "reason": row["reason"],
+                "resolution": row["resolution"],
             }
             for row in store.get_dlq(cfg.customer_id)
         ],
@@ -392,6 +513,7 @@ def eval_run(
                 "predicted": predicted,
                 "strategy": result.strategy,
                 "confidence": result.confidence,
+                "leftover": result.leftover,
                 "correct": correct,
             })
 

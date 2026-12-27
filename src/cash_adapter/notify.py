@@ -6,7 +6,7 @@ import logging
 import smtplib
 import time
 from email.message import EmailMessage
-from typing import Any, Mapping, Optional
+from typing import Mapping, Optional
 
 from .retry import TransientError, with_retry
 

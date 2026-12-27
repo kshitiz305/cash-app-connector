@@ -9,3 +9,5 @@ E7,2026-11-09,2000.00,Bishop Lifting Products,,ACH,Unrelated remittance note
 E8,2026-11-10,2210.00,Bishop Lifting Products,,ACH,Balance due
 E9,2026-11-11,5000.00,Bishop Lifting Products,bl-1007,ACH,Lowercase reference
 E10,2026-11-12,330.00,Bishop Lifting Products,BL-1008,Wire,Second request
+E11,2026-11-13,6850.00,Bishop Lifting Products,"BL-1009, BL-1010",ACH,Lump sum for two invoices
+E12,2026-11-14,2500.00,Bishop Lifting Products,,ACH,Remittance for BL-1011 and BL-1012

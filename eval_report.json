@@ -3,7 +3,7 @@
   "customer_id": "bishop-lifting",
   "config": "customer-a",
   "erp_type": "netsuite",
-  "generated_at": "2026-12-27T11:07:20Z",
+  "generated_at": "2026-12-27T12:27:48Z",
   "passed": true,
   "gates": [
     {
@@ -32,22 +32,22 @@
     }
   ],
   "schema_validation": {
-    "rows": 10,
-    "valid": 10,
+    "rows": 12,
+    "valid": 12,
     "invalid": 0,
     "invalid_rows": [],
     "pass": true
   },
   "duplicate_detection": {
-    "first_pass_ingested": 10,
-    "second_pass_duplicates": 10,
-    "expected_duplicates": 10,
+    "first_pass_ingested": 12,
+    "second_pass_duplicates": 12,
+    "expected_duplicates": 12,
     "pass": true
   },
   "match_accuracy": {
     "fixture": "evals/fixtures/bishop-lifting/heldout_payments.csv",
-    "labelled": 10,
-    "true_positives": 8,
+    "labelled": 12,
+    "true_positives": 10,
     "false_positives": 0,
     "false_negatives": 0,
     "true_negatives": 2,
@@ -62,6 +62,7 @@
         "predicted": "BL-1001",
         "strategy": "exact_invoice_reference",
         "confidence": 1.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -71,6 +72,7 @@
         "predicted": "BL-1002",
         "strategy": "fuzzy_customer_amount",
         "confidence": 0.9896,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -80,6 +82,7 @@
         "predicted": "BL-1003",
         "strategy": "fuzzy_customer_amount",
         "confidence": 1.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -89,6 +92,7 @@
         "predicted": "BL-1006",
         "strategy": "remittance_notes_regex",
         "confidence": 0.95,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -98,6 +102,7 @@
         "predicted": "BL-1005",
         "strategy": "fuzzy_customer_amount",
         "confidence": 1.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -107,6 +112,7 @@
         "predicted": null,
         "strategy": null,
         "confidence": 0.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -116,6 +122,7 @@
         "predicted": null,
         "strategy": null,
         "confidence": 0.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -125,6 +132,7 @@
         "predicted": "BL-1004",
         "strategy": "fuzzy_customer_amount",
         "confidence": 1.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -134,6 +142,7 @@
         "predicted": "BL-1007",
         "strategy": "exact_invoice_reference",
         "confidence": 1.0,
+        "leftover": 0.0,
         "correct": true
       },
       {
@@ -143,6 +152,27 @@
         "predicted": "BL-1008",
         "strategy": "exact_invoice_reference",
         "confidence": 1.0,
+        "leftover": 0.0,
+        "correct": true
+      },
+      {
+        "case_id": "E11",
+        "labelled": true,
+        "expected": "BL-1009, BL-1010",
+        "predicted": "BL-1009, BL-1010",
+        "strategy": "multi_invoice",
+        "confidence": 1.0,
+        "leftover": 0.0,
+        "correct": true
+      },
+      {
+        "case_id": "E12",
+        "labelled": true,
+        "expected": "BL-1011, BL-1012",
+        "predicted": "BL-1011, BL-1012",
+        "strategy": "multi_invoice",
+        "confidence": 0.9,
+        "leftover": 400.0,
         "correct": true
       }
     ]

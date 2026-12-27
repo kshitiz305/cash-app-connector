@@ -5,10 +5,12 @@ operates the adapter.
 
 ## 1. Prerequisites
 
-- Docker Engine 24+ with Compose v2 (for `docker compose up`), or
+- Docker Engine 24+ with Compose v2.24+ (for `docker compose up`; the compose
+  file uses the `env_file` long syntax with `required: false`), or
 - Python 3.11+ and `pip` (for local runs and tests).
 - Read-only SFTP access to the payment drop folder:
-  host, port, username, and either password or private key.
+  host, port, username, either password or private key, and the server host
+  key (fingerprint confirmed with the customer's IT).
 - NetSuite: account realm id (e.g. `1234567_SB1`) and an OAuth2 client
   (client id + secret) with permission to read open invoices and mark payments.
 - Optional: Slack incoming-webhook URL, SMTP details for exception email.
@@ -28,6 +30,7 @@ Copy `.env.example` to `.env` and fill it. `.env` is git-ignored.
 | `SFTP_PORT` | no (22) | `sources.py` | SFTP port |
 | `SFTP_USERNAME` / `SFTP_PASSWORD` | remote SFTP | `sources.py` | SFTP login |
 | `SFTP_PRIVATE_KEY_PATH` | remote SFTP (alt.) | `sources.py` | path to private key inside the container |
+| `SFTP_KNOWN_HOSTS_PATH` | yes (remote SFTP) | `sources.py` | path to a known_hosts file inside the container. Remote SFTP refuses to connect without it |
 | `NETSUITE_MODE` | no (`auto`) | `erp.py` | `auto`, `mock`, `http` |
 | `NETSUITE_BASE_URL` | http mode | `erp.py` | API base URL |
 | `NETSUITE_TOKEN_URL` | no | `erp.py` | token endpoint (default `<base_url>/oauth/token`) |
@@ -66,13 +69,54 @@ What happens:
 3. Command is `daemon --customer customer-a --run-now`: one reconcile with
    write-back at start, then on the customer's `sync_schedule` (daily 06:00 for
    Bishop Lifting). YAML is re-read on every cycle, so config edits apply
-   without a restart.
+   without a restart. The container uses UTC, so schedule times are UTC.
 
-For real SFTP: set `SFTP_HOST` to the real host, `SFTP_USERNAME`, and
-`SFTP_PASSWORD` or `SFTP_PRIVATE_KEY_PATH` in `.env`. In compose, add a bind
-mount for the key file (e.g. `- ./keys/id_ed25519:/keys/id_ed25519:ro`) and set
-`SFTP_PRIVATE_KEY_PATH=/keys/id_ed25519`. Then remove the `SFTP_LOCAL_DIR: /data`
-default from `docker-compose.yml` or leave it unused.
+### Real SFTP: host key pinning
+
+The adapter checks the SFTP server host key against a pinned `known_hosts`
+file. It rejects an unknown or changed key and does not retry. Unknown keys
+and key mismatches fail at once with a config error.
+
+1. Get the server host key on a trusted machine and compare the fingerprint
+   with the value from the customer's IT:
+   ```bash
+   mkdir -p keys
+   ssh-keyscan -p 22 -t ed25519 sftp.example.com > keys/known_hosts
+   ssh-keygen -lf keys/known_hosts
+   ```
+   For a port other than 22, use `-p <port>`. `ssh-keyscan` then writes the
+   entry as `[sftp.example.com]:<port>`. Keep that format; paramiko needs it
+   for non-default ports. You can add more than one key type (for example
+   `-t rsa,ecdsa,ed25519`) from trusted sources.
+2. Set the SFTP login and the known-hosts path in `.env`:
+   ```
+   SFTP_HOST=sftp.example.com
+   SFTP_PORT=22
+   SFTP_USERNAME=ar-drop
+   SFTP_PASSWORD=...
+   SFTP_KNOWN_HOSTS_PATH=/keys/known_hosts
+   ```
+   Use `SFTP_PRIVATE_KEY_PATH=/keys/id_ed25519` instead of `SFTP_PASSWORD` if
+   the customer uses a key.
+3. Bind mount the files read-only in `docker-compose.yml` under the `adapter`
+   service:
+   ```yaml
+   volumes:
+     - ./sample_data:/data:ro
+     - adapter_state:/state
+     - ./keys/known_hosts:/keys/known_hosts:ro
+     - ./keys/id_ed25519:/keys/id_ed25519:ro   # only if you use a key
+   ```
+   Set `SFTP_PRIVATE_KEY_PATH=/keys/id_ed25519` in `.env` when you mount a key.
+   The files must be readable by the container user (uid 10001).
+4. Recreate the service: `docker compose up -d --build adapter`. The
+   `SFTP_LOCAL_DIR: /data` value in compose is unused when `SFTP_HOST` is not
+   `local`.
+
+Host key rotation: when the customer rotates the SFTP server key, run
+`ssh-keyscan` again, verify the new fingerprint with their IT, replace
+`keys/known_hosts`, and restart the adapter. A mismatch stops every run until
+the file is updated.
 
 Optional: inspect the simulated ERP API over HTTP:
 
@@ -108,7 +152,9 @@ overrides variables that are already set.
      `realm_id` (NetSuite) or `account_id` (SAP/QuickBooks).
    - `sftp_host`, `sftp_directory`, `file_pattern`. Keep secrets as `{{...}}`.
    - `matching_rules`: `tolerance_pct`, `enabled_strategies`,
-     `fuzzy_name_threshold`, `max_match_attempts`, `remittance_patterns`.
+     `fuzzy_name_threshold`, `max_match_attempts`, `remittance_patterns`,
+     `allow_multi_invoice` (true/false, default false) and `leftover_action`
+     (`dlq` or `exception`, default `dlq`).
    - `field_mappings`: file column -> internal field. Required internal fields:
      `paid_at`, `amount_usd`, `payer_name`, `invoice_number`. Optional:
      `payment_method`, `notes`. Allowed internal fields are fixed in
@@ -138,28 +184,62 @@ overrides variables that are already set.
 
 - Every reconcile writes `reports/reconciliation_<config>_<UTC>.json` and
   `reports/latest_<config>.json` with `summary` (`matched`, `unmatched`,
-  `exceptions`, `duplicates`, `rejected`), per-payment detail, DLQ state and
-  cumulative totals.
+  `leftovers`, `exceptions`, `duplicates`, `rejected`), per-payment detail
+  (including `allocations` for multi-invoice payments), DLQ state, leftover
+  payments and cumulative totals.
 - Logs are JSON lines on stdout with `event`, `customer_id`, `payment_id` and
   other fields. Example events: `ingest.payment`, `ingest.duplicate`,
-  `match.matched`, `match.unmatched`, `writeback.applied`, `exception.created`,
+  `match.matched`, `match.unmatched`, `match.leftover`, `match.leftover_retry`,
+  `match.leftover_recovered`, `writeback.applied`, `exception.created`,
   `erp.retry`.
 
 ### Dead-letter queue (unmatched payments)
 
 - Table: `unmatched_payments` in `DB_PATH`.
 - `status`: `open` (attempts < `max_match_attempts`), `dead_letter` (threshold
-  reached), `recovered` (later matched).
-- Every `match` and `reconcile` run retries the DLQ and increments `attempts`.
-- Recovery: fix the root cause (add the missing invoice, correct master data,
-  add a remittance regex to the config), then run
+  reached), `recovered` (later matched), `closed` (closed by an operator after
+  review).
+- Every `match` and `reconcile` run retries the DLQ (rows in `open` or
+  `dead_letter`) and increments `attempts`.
+- Leftover amounts of multi-invoice payments have ids `<payment_id>:leftover`.
+  With `leftover_action: exception` an exception record is also created; with
+  `leftover_action: dlq` the row stays in the DLQ only.
+- **Leftover retry.** Each `match` and `reconcile` run also retries leftover
+  rows that were already in the DLQ before the run. The retry tries single
+  invoice matching only (`exact`, `fuzzy`, `remittance`, never multi-invoice)
+  with the leftover amount, payer, date, original notes and invoice refs.
+  - If it matches an open invoice, the match is recorded under the original
+    `payment_id`, the invoice is written back on reconcile, and the leftover
+    row becomes `recovered` with a `resolution` note that names the invoice.
+  - If it does not match, `attempts` goes up by 1 and the row becomes
+    `dead_letter` at `max_match_attempts`. It is retried again on later runs.
+  - A leftover created in the current run is not retried in that same run. It
+    starts at `attempts = 1`.
+  - If an exception record was already created for the leftover, recovering
+    the leftover does not close that ERP exception (the adapter has no
+    resolve-exception call). Close it in NetSuite or the dispute tool.
+- **Manual close.** After an operator reviews a leftover or unmatched row
+  (write-off, refund, credit note), close it:
+  ```bash
+  python adapter.py close-dlq --customer customer-a \
+    --payment-id '<payment_id>:leftover' --note 'approved write-off, ticket AR-123'
+  ```
+  In Docker use
+  `docker compose run --rm adapter close-dlq --customer customer-a --payment-id ... --note ...`.
+  `--payment-id` can be repeated to close several rows. Only `open` and
+  `dead_letter` rows can be closed. The command prints JSON with `closed` and
+  `failed` lists; exit code 2 means at least one row was not closed. Closed
+  rows are not retried and do not create new exceptions. The `--note` is stored
+  in the `resolution` column.
+- Recovery of a normal unmatched payment: fix the root cause (add the missing
+  invoice, correct master data, add a remittance regex to the config), then run
   `python adapter.py match --customer customer-a` and
   `python adapter.py reconcile --customer customer-a --write-back`.
   With the mock ERP, add the invoice to the JSON store (`MOCK_NETSUITE_DATA`)
   or restart with an updated seed.
 - Inspect:
   ```bash
-  sqlite3 /state/adapter.sqlite "SELECT payment_id, status, attempts, reason FROM unmatched_payments;"
+  sqlite3 /state/adapter.sqlite "SELECT payment_id, status, attempts, resolution, reason FROM unmatched_payments;"
   ```
 
 ### Retry behaviour
@@ -167,6 +247,7 @@ overrides variables that are already set.
 - NetSuite HTTP and SFTP calls retry on HTTP 429, 5xx and network errors: up to
   4 attempts, exponential backoff 0.5s, 1s, 2s (max 8s, 10% jitter).
 - 4xx other than 429 fail at once (no retry).
+- An unknown SFTP host key or a host key mismatch fails at once (no retry).
 - Slack posts retry the same way. A failed notification never stops a run.
 
 ### Tests
@@ -175,10 +256,11 @@ overrides variables that are already set.
 .venv/bin/python -m pytest evals -q
 ```
 
-15 tests: config validation, schema validation, XLSX + CSV parsing, duplicate
-detection, all three match strategies, tolerance per customer, DLQ + recovery,
-write-back + exceptions, eval gates for both customers, retry/backoff, CLI
-end-to-end.
+21 tests: config validation, schema validation, XLSX + CSV parsing, duplicate
+detection, all three match strategies, multi-invoice allocation and leftover
+routing and retry/close, legacy DB migration, tolerance per customer, DLQ +
+recovery, write-back + exceptions, eval gates for both customers,
+retry/backoff, SFTP known-hosts pinning, CLI end-to-end.
 
 ## 7. Rollback
 
@@ -214,8 +296,8 @@ safe and fast.
    ```bash
    docker compose down -v     # removes adapter_state volume
    ```
-   Processed files are then read again; ERP-side idempotency (`payment_id`)
-   prevents double applications.
+   Processed files are then read again; ERP-side idempotency (`payment_id` +
+   `invoice_number`) prevents double applications.
 6. **Config rollback:** configs are versioned in git. Restore the previous YAML
    and restart, or wait one cycle (the daemon re-reads YAML every run).
 
@@ -233,5 +315,7 @@ docker compose run --rm adapter eval --customer customer-a
   written or deleted on the SFTP server.
 - Container runs as a non-root user; `/data` mount is read-only.
 - Logs do not print secrets. Do not set `LOG_LEVEL=DEBUG` in production.
-- Before production SFTP: replace `AutoAddPolicy` in
-  `src/cash_adapter/sources.py` with a pinned known-hosts file.
+- SFTP host key checking is enforced with a pinned known-hosts file
+  (`SFTP_KNOWN_HOSTS_PATH`). Keep the file and private key out of git
+  (`keys/` is ignored by `.gitignore`), readable only by the deploy user and
+  the container user.

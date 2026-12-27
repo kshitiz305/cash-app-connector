@@ -33,6 +33,7 @@ SFTP (read-only) -> ingest -> validate -> dedupe -> match -> DLQ / exceptions ->
                                                           |
                                                +----------v----------+
                                                |  matching.py        |
+                                               |  0 multi-invoice    |
                                                |  1 exact reference  |
                                                |  2 fuzzy name+amount|
                                                |  3 remittance regex |
@@ -56,11 +57,14 @@ Key design points:
   natural key. The same payment in a new file is counted as a duplicate, not
   ingested twice. The same file is skipped by SHA-256.
 - **DLQ is explicit.** `unmatched_payments` holds every payment that failed all
-  enabled strategies, with attempts, reason and status (`open`, `dead_letter`,
-  `recovered`). Each `match` or `reconcile` run retries the DLQ, so a payment
-  recovers by itself once the invoice exists in the ERP.
-- **Write-back is idempotent.** Payments are applied to the ERP once (tracked in
-  `write_backs`, and the mock ERP also de-duplicates by `payment_id`).
+  enabled strategies (plus leftover amounts of split payments), with attempts,
+  reason, resolution note and status (`open`, `dead_letter`, `recovered`,
+  `closed`). Each `match` or `reconcile` run retries the DLQ, including leftover
+  rows, so a payment or leftover recovers by itself when a matching invoice
+  appears. An operator can close a reviewed row with `adapter.py close-dlq`.
+- **Write-back is idempotent.** Each payment-to-invoice application is sent to
+  the ERP once (tracked in `write_backs` by `payment_id` + `invoice_number`, and
+  the mock ERP also de-duplicates by that pair).
 - **Quality gates before go-live.** `eval` checks schema validity, duplicate
   detection and precision/recall against a held-out, manually matched sample.
 
@@ -68,13 +72,13 @@ Key design points:
 
 ```
 adapter.py                    CLI entry point
-config/customer-a.yaml        Bishop Lifting (NetSuite, CSV, 2.0% tolerance, 3 strategies)
-config/customer-b.yaml        Acme Industrial (SAP, XLSX, 0.5% tolerance, 2 strategies)
+config/customer-a.yaml        Bishop Lifting (NetSuite, CSV, 2.0% tolerance, 3 strategies, leftover -> exception)
+config/customer-b.yaml        Acme Industrial (SAP, XLSX, 0.5% tolerance, 2 strategies, leftover -> DLQ)
 src/cash_adapter/
   config.py                   YAML load, {{ENV}} resolution, validation
   schema.py                   column mapping, validation, payment id
   sources.py                  read-only SFTP / local folder, CSV + XLSX parsing
-  matching.py                 exact -> fuzzy -> remittance engine
+  matching.py                 multi-invoice, exact, fuzzy, remittance engine
   erp.py                      mock NetSuite client + OAuth2 HTTP client with retry
   storage.py                  SQLite tables incl. DLQ `unmatched_payments`
   pipeline.py                 ingest, match, reconcile, eval
@@ -82,7 +86,7 @@ src/cash_adapter/
   retry.py                    exponential backoff for 429 / 5xx
   daemon.py                   cron scheduler (sync_schedule)
 mock_netsuite/                simulated NetSuite API (backend + optional HTTP server)
-evals/test_match.py           15 pytest checks (quality gates)
+evals/test_match.py           21 pytest checks (quality gates)
 evals/fixtures/<customer_id>/ held-out payments + labels
 sample_data/                  demo payment file for Bishop Lifting
 Dockerfile, docker-compose.yml
@@ -92,6 +96,8 @@ eval_report.json              sample output of `adapter.py eval`
 ```
 
 ## Quick start (Docker)
+
+Requires Docker Engine 24+ and Compose v2.24+.
 
 ```bash
 cp .env.example .env        # set NETSUITE_REALM_ID, SAP_ACCOUNT_ID, routing vars
@@ -117,6 +123,7 @@ export NETSUITE_REALM_ID=1234567_SB1 SFTP_HOST=local SFTP_LOCAL_DIR=sample_data 
 .venv/bin/python adapter.py match           --customer customer-a
 .venv/bin/python adapter.py reconcile       --customer customer-a --write-back
 .venv/bin/python adapter.py eval            --customer customer-a
+.venv/bin/python adapter.py close-dlq       --customer customer-a --payment-id '<id>' --note 'reviewed'
 ```
 
 `--customer` accepts the file stem (`customer-a`) or the `customer_id`
@@ -127,6 +134,15 @@ machine-readable result. With `LOG_LEVEL=WARNING` only the result line appears.
 
 ## How matching works
 
+0. `multi_invoice` (off by default, `allow_multi_invoice: true`): collect invoice
+   references from the `invoice_number` field (separate them with commas,
+   semicolons, slashes or spaces) and from all `remittance_patterns` hits in the
+   notes. If two or more referenced invoices are open, apply the payment in
+   reference order: each invoice takes up to its open balance, and the last one
+   can take a partial amount. An overpayment inside `tolerance_pct` of the total
+   due is written off. A larger leftover is routed by `leftover_action`:
+   `dlq` (default) keeps it in `unmatched_payments` under `<payment_id>:leftover`;
+   `exception` also creates an exception record and sends the alerts.
 1. `exact_invoice_reference`: normalized `invoice_reference` equals an open
    invoice number (case and punctuation are ignored).
 2. `fuzzy_customer_amount`: customer name similarity >= `fuzzy_name_threshold`
@@ -142,16 +158,17 @@ an already-paid invoice does not double-apply; it goes to the DLQ.
 
 ## Sample run results (local sample data, mock NetSuite)
 
-From `sample_data/inbound/payments/payment_2026-12-20.csv` (7 rows):
+From `sample_data/inbound/payments/payment_2026-12-20.csv` (8 rows):
 
 | Step | Result |
 |---|---|
-| Ingest | 5 ingested, 1 duplicate, 1 rejected (bad date + amount) |
-| Match | 4 matched (2 exact, 1 fuzzy, 1 remittance), 1 unmatched -> DLQ (`open`, attempts=1) |
-| Reconcile `--write-back` | 4 invoices updated, 1 exception record created (BL-9999) |
-| Stock sample retry | second reconcile: 0 new matches, DLQ attempts=2, report written |
+| Ingest | 6 ingested, 1 duplicate, 1 rejected (bad date + amount) |
+| Match | 5 matched (2 exact, 1 fuzzy, 1 remittance, 1 multi-invoice), 1 unmatched -> DLQ (`open`, attempts=1), 1 leftover of 670.00 -> DLQ (`open`, attempts=1) |
+| Reconcile `--write-back` | 6 invoices updated, 2 exception records created (BL-9999 and the 670.00 leftover) |
+| Stock sample retry | second reconcile: 0 new matches, 0 new exceptions, both DLQ rows at attempts=2, report written |
+| Multi-invoice row | 6000.00 covers BL-1007 (5000.00) and BL-1008 (330.00); the 670.00 leftover is above the 2% tolerance (106.60), so it goes to the DLQ and creates a `leftover` exception. On the next run the leftover is retried and stays in the DLQ (`open`, attempts=2) until an operator matches or closes it |
 | Recovery after adding invoice BL-9999 | `match`: 1 matched via exact, DLQ status `recovered`; reconcile wrote back 1 invoice |
-| Eval (`customer-a`) | schema 10/10, duplicate recall 10/10, precision 1.00, recall 1.00, all gates pass |
+| Eval (`customer-a`) | schema 12/12, duplicate recall 12/12, precision 1.00, recall 1.00, all gates pass (includes 2 multi-invoice cases, 1 with a leftover) |
 
 `eval_report.json` in the repo root is the real output of that eval run.
 These numbers come from the sample data and the mock ERP, not from production.
@@ -167,10 +184,12 @@ Copy `config/customer-b.yaml`, change the values, set its env vars, run
   the REST paths used by `mock_netsuite/server.py`. Confirm the exact token
   endpoint and payload against the customer's NetSuite account before enabling
   `NETSUITE_MODE=http`.
-- One payment matches one invoice. Split payments across several invoices (and
-  short-pay deduction handling) are not implemented; those payments go to the
-  DLQ.
-- SFTP host key checking is disabled (`AutoAddPolicy`). Add a known-hosts file
-  before production use.
+- Multi-invoice matching only uses explicit references (the `invoice_number`
+  field or `remittance_patterns` hits). It does not guess a group of invoices
+  from payer name and amount alone. A leftover is retried with single-invoice
+  matching only; it is never split across several new invoices. An operator
+  can close a reviewed leftover with `close-dlq`.
+- Remote SFTP needs a pinned known-hosts file (`SFTP_KNOWN_HOSTS_PATH`).
+  Unknown or changed server keys are rejected. See `DEPLOYMENT.md`.
 - `eval_report.json` is produced only for `customer-a` in the repo root; other
   customers write to `EVAL_REPORT_PATH`.

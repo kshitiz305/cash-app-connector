@@ -1,0 +1,322 @@
+"""SQLite storage: payments, duplicates, rejected rows, DLQ, matches, exceptions."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS processed_files (
+    customer_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    ingested_at TEXT NOT NULL,
+    PRIMARY KEY (customer_id, filename, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+    payment_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    source_file TEXT,
+    paid_at TEXT NOT NULL,
+    amount_usd REAL NOT NULL,
+    payer_name TEXT NOT NULL,
+    invoice_number TEXT,
+    payment_method TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    ingested_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payments_customer_status ON payments (customer_id, status);
+
+CREATE TABLE IF NOT EXISTS duplicates (
+    payment_id TEXT NOT NULL,
+    customer_id TEXT NOT NULL,
+    first_source_file TEXT,
+    duplicate_source_file TEXT,
+    detected_at TEXT NOT NULL,
+    PRIMARY KEY (payment_id, duplicate_source_file)
+);
+
+CREATE TABLE IF NOT EXISTS rejected_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id TEXT NOT NULL,
+    source_file TEXT,
+    row_number INTEGER,
+    raw TEXT,
+    errors TEXT,
+    rejected_at TEXT NOT NULL
+);
+
+-- Dead-letter queue: payments that failed every enabled matching strategy.
+CREATE TABLE IF NOT EXISTS unmatched_payments (
+    payment_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    source_file TEXT,
+    payload TEXT NOT NULL,
+    reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dlq_customer_status ON unmatched_payments (customer_id, status);
+
+CREATE TABLE IF NOT EXISTS matches (
+    payment_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    invoice_number TEXT NOT NULL,
+    invoice_id TEXT,
+    strategy TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    amount_applied REAL NOT NULL,
+    difference REAL NOT NULL,
+    matched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exceptions (
+    exception_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    routed_to TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS write_backs (
+    payment_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    invoice_number TEXT NOT NULL,
+    invoice_status TEXT NOT NULL,
+    erp_ref TEXT,
+    written_at TEXT NOT NULL
+);
+"""
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Storage:
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---------------------------------------------------------------- files
+    def file_already_processed(self, customer_id: str, filename: str, sha256: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM processed_files WHERE customer_id=? AND filename=? AND sha256=?",
+                (customer_id, filename, sha256),
+            ).fetchone()
+            return row is not None
+
+    def record_file(self, customer_id: str, filename: str, sha256: str, row_count: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO processed_files (customer_id, filename, sha256, row_count, ingested_at) VALUES (?,?,?,?,?)",
+                (customer_id, filename, sha256, row_count, utcnow()),
+            )
+            self._conn.commit()
+
+    # ------------------------------------------------------------- payments
+    def insert_payment(self, customer_id: str, record: dict, source_file: str) -> str:
+        """Insert a validated payment. Returns 'inserted' or 'duplicate'."""
+        now = utcnow()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT source_file FROM payments WHERE payment_id=?", (record["payment_id"],)
+            ).fetchone()
+            if existing is not None:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO duplicates (payment_id, customer_id, first_source_file, duplicate_source_file, detected_at) VALUES (?,?,?,?,?)",
+                    (record["payment_id"], customer_id, existing["source_file"], source_file, now),
+                )
+                self._conn.commit()
+                return "duplicate"
+            self._conn.execute(
+                """INSERT INTO payments (payment_id, customer_id, source_file, paid_at, amount_usd, payer_name,
+                       invoice_number, payment_method, notes, status, ingested_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?, ?)""",
+                (
+                    record["payment_id"],
+                    customer_id,
+                    source_file,
+                    record["paid_at"],
+                    record["amount_usd"],
+                    record["payer_name"],
+                    record["invoice_number"],
+                    record["payment_method"],
+                    record["notes"],
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return "inserted"
+
+    def record_rejected(self, customer_id: str, source_file: str, row_number: int, raw: str, errors: list[str]) -> None:
+        import json
+
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO rejected_payments (customer_id, source_file, row_number, raw, errors, rejected_at) VALUES (?,?,?,?,?,?)",
+                (customer_id, source_file, row_number, raw, json.dumps(errors), utcnow()),
+            )
+            self._conn.commit()
+
+    def pending_payments(self, customer_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM payments WHERE customer_id=? AND status IN ('pending','unmatched') ORDER BY ingested_at, payment_id",
+                (customer_id,),
+            ).fetchall()
+
+    # --------------------------------------------------------------- DLQ
+    def mark_matched(self, customer_id: str, payment_id: str, result: Any) -> None:
+        now = utcnow()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE payments SET status='matched', updated_at=? WHERE payment_id=?", (now, payment_id)
+            )
+            self._conn.execute(
+                """INSERT OR REPLACE INTO matches (payment_id, customer_id, invoice_number, invoice_id, strategy,
+                       confidence, amount_applied, difference, matched_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    payment_id,
+                    customer_id,
+                    result.invoice_number,
+                    result.invoice_id,
+                    result.strategy,
+                    result.confidence,
+                    result.amount_applied,
+                    result.difference,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE unmatched_payments SET status='recovered', updated_at=? WHERE payment_id=?",
+                (now, payment_id),
+            )
+            self._conn.commit()
+
+    def mark_unmatched(
+        self,
+        customer_id: str,
+        payment_id: str,
+        source_file: Optional[str],
+        payload: str,
+        reason: str,
+        max_attempts: int,
+    ) -> str:
+        """Record a failed match in the DLQ. Returns the DLQ status ('open' or 'dead_letter')."""
+        now = utcnow()
+        max_attempts = max(1, int(max_attempts))
+        with self._lock:
+            self._conn.execute(
+                "UPDATE payments SET status='unmatched', updated_at=? WHERE payment_id=?", (now, payment_id)
+            )
+            row = self._conn.execute(
+                "SELECT attempts FROM unmatched_payments WHERE payment_id=?", (payment_id,)
+            ).fetchone()
+            if row is None:
+                attempts = 1
+            else:
+                attempts = int(row["attempts"]) + 1
+            status = "dead_letter" if attempts >= max_attempts else "open"
+            if row is None:
+                self._conn.execute(
+                    """INSERT INTO unmatched_payments (payment_id, customer_id, source_file, payload, reason, attempts, status, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (payment_id, customer_id, source_file, payload, reason, attempts, status, now, now),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE unmatched_payments SET reason=?, attempts=?, status=?, updated_at=? WHERE payment_id=?",
+                    (reason, attempts, status, now, payment_id),
+                )
+            self._conn.commit()
+            return status
+
+    def get_dlq_attempts(self, payment_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT attempts FROM unmatched_payments WHERE payment_id=?", (payment_id,)
+            ).fetchone()
+            return int(row["attempts"]) if row is not None else 0
+
+    def get_dlq(self, customer_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM unmatched_payments WHERE customer_id=? ORDER BY created_at, payment_id",
+                (customer_id,),
+            ).fetchall()
+
+    # ------------------------------------------------------------ matches
+    def matched_pending_writeback(self, customer_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                """SELECT m.*, p.paid_at FROM matches m
+                   JOIN payments p ON p.payment_id = m.payment_id
+                   LEFT JOIN write_backs w ON w.payment_id = m.payment_id
+                   WHERE m.customer_id=? AND w.payment_id IS NULL
+                   ORDER BY m.matched_at, m.payment_id""",
+                (customer_id,),
+            ).fetchall()
+
+    def record_writeback(self, payment_id: str, customer_id: str, invoice_number: str, invoice_status: str, erp_ref: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO write_backs (payment_id, customer_id, invoice_number, invoice_status, erp_ref, written_at) VALUES (?,?,?,?,?,?)",
+                (payment_id, customer_id, invoice_number, invoice_status, erp_ref, utcnow()),
+            )
+            self._conn.commit()
+
+    # --------------------------------------------------------- exceptions
+    def exception_exists(self, payment_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM exceptions WHERE payment_id=?", (payment_id,)).fetchone()
+            return row is not None
+
+    def record_exception(self, exception_id: str, customer_id: str, payment_id: str, payload: str, routed_to: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO exceptions (exception_id, customer_id, payment_id, payload, routed_to, created_at) VALUES (?,?,?,?,?,?)",
+                (exception_id, customer_id, payment_id, payload, routed_to, utcnow()),
+            )
+            self._conn.commit()
+
+    # ------------------------------------------------------------ counts
+    def counts(self, customer_id: str) -> dict:
+        with self._lock:
+            def one(sql: str, args: tuple = (customer_id,)) -> int:
+                return int(self._conn.execute(sql, args).fetchone()[0])
+
+            return {
+                "payments_total": one("SELECT COUNT(*) FROM payments WHERE customer_id=?"),
+                "matched_total": one("SELECT COUNT(*) FROM payments WHERE customer_id=? AND status='matched'"),
+                "unmatched_total": one("SELECT COUNT(*) FROM payments WHERE customer_id=? AND status='unmatched'"),
+                "duplicates_total": one("SELECT COUNT(*) FROM duplicates WHERE customer_id=?"),
+                "rejected_total": one("SELECT COUNT(*) FROM rejected_payments WHERE customer_id=?"),
+                "dlq_open": one("SELECT COUNT(*) FROM unmatched_payments WHERE customer_id=? AND status='open'"),
+                "dlq_dead_letter": one("SELECT COUNT(*) FROM unmatched_payments WHERE customer_id=? AND status='dead_letter'"),
+                "exceptions_total": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=?"),
+                "write_backs_total": one("SELECT COUNT(*) FROM write_backs WHERE customer_id=?"),
+            }

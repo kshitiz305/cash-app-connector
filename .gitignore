@@ -17,10 +17,5 @@ venv/
 *.db
 data/
 logs/
+reports/
 out/
-eval_report.json
-
-# OS / editor
-.DS_Store
-.idea/
-.vscode/

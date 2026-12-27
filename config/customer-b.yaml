@@ -1,0 +1,29 @@
+# Customer B: same adapter code, different ERP / tolerance / columns / rules.
+# To onboard a new customer, copy this file, change the values, and add the
+# matching env vars to .env. No code change is needed.
+customer_id: acme-industrial
+erp_type: sap
+account_id: "{{SAP_ACCOUNT_ID}}"
+sftp_host: "{{SFTP_HOST}}"
+sftp_directory: "/outbound/remittance/"
+file_pattern: "payment_*.xlsx"
+matching_rules:
+  tolerance_pct: 0.5
+  enabled_strategies:
+    - exact_invoice_reference
+    - fuzzy_customer_amount
+  fuzzy_name_threshold: 0.9
+  max_match_attempts: 2
+  remittance_patterns: []          # this customer does not use remittance regexes
+field_mappings:
+  PaymentDate: paid_at
+  Amount: amount_usd
+  Payer: payer_name
+  InvoiceRef: invoice_number
+  Method: payment_method
+  Notes: notes
+exception_routing:
+  slack_webhook: "{{SLACK_WEBHOOK_URL}}"
+  email: "{{EXCEPTION_EMAIL}}"
+  create_stuut_dispute: false      # exceptions stay local, they are mailed to AR
+sync_schedule: "30 5 * * 1-5"      # weekdays 5:30 AM

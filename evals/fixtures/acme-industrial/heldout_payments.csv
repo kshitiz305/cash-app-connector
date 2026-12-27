@@ -1,0 +1,6 @@
+case_id,PaymentDate,Amount,Payer,InvoiceRef,Method,Notes
+C1,2026-11-03,20000.00,Acme Industrial Supply,AI-2001,ACH,Invoice AI-2001
+C2,2026-11-04,6760.00,Acme Industrial Supply Inc,,ACH,Monthly
+C3,2026-11-05,3200.00,Acme Industrial Supply,,Wire,Remit AI-2003
+C4,2026-11-06,3250.00,Acme Industrial,,ACH,Partial
+C5,2026-11-07,500.00,Unknown Co,AI-9999,Check,No invoice

@@ -1,0 +1,11 @@
+case_id,payment_date,amount,customer_name,invoice_reference,payment_method,remittance_notes
+E1,2026-11-03,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001
+E2,2026-11-04,8405.00,Bishop Lifting Products,,ACH,Monthly payment
+E3,2026-11-05,4300.50,Bishop Lifting,,Wire,Payment
+E4,2026-11-06,1500.00,BLP Holdings LLC,,Check,Per remittance advice BL-1006
+E5,2026-11-07,9750.00,Bishop Lifting Products,,ACH,INV BL-1005 paid in full
+E6,2026-11-08,999.00,Unknown Payer,BL-9999,Check,No matching invoice
+E7,2026-11-09,2000.00,Bishop Lifting Products,,ACH,Unrelated remittance note
+E8,2026-11-10,2210.00,Bishop Lifting Products,,ACH,Balance due
+E9,2026-11-11,5000.00,Bishop Lifting Products,bl-1007,ACH,Lowercase reference
+E10,2026-11-12,330.00,Bishop Lifting Products,BL-1008,Wire,Second request

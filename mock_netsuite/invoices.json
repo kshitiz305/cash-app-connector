@@ -1,0 +1,19 @@
+{
+  "invoices": {
+    "bishop-lifting": [
+      {"invoice_id": "NS-BL-1001", "invoice_number": "BL-1001", "customer_name": "Bishop Lifting Products", "balance_due": 12500.00, "currency": "USD"},
+      {"invoice_id": "NS-BL-1002", "invoice_number": "BL-1002", "customer_name": "Bishop Lifting Products", "balance_due": 8400.00, "currency": "USD"},
+      {"invoice_id": "NS-BL-1003", "invoice_number": "BL-1003", "customer_name": "Bishop Lifting", "balance_due": 4300.50, "currency": "USD"},
+      {"invoice_id": "NS-BL-1004", "invoice_number": "BL-1004", "customer_name": "Bishop Lifting Products", "balance_due": 2210.00, "currency": "USD"},
+      {"invoice_id": "NS-BL-1005", "invoice_number": "BL-1005", "customer_name": "Bishop Lifting Products", "balance_due": 9750.00, "currency": "USD"},
+      {"invoice_id": "NS-BL-1006", "invoice_number": "BL-1006", "customer_name": "Bishop Lifting Products", "balance_due": 1500.00, "currency": "USD"},
+      {"invoice_id": "NS-BL-1007", "invoice_number": "BL-1007", "customer_name": "Bishop Lifting Products", "balance_due": 5000.00, "currency": "USD"},
+      {"invoice_id": "NS-BL-1008", "invoice_number": "BL-1008", "customer_name": "Bishop Lifting Products", "balance_due": 330.00, "currency": "USD"}
+    ],
+    "acme-industrial": [
+      {"invoice_id": "AI-2001", "invoice_number": "AI-2001", "customer_name": "Acme Industrial Supply", "balance_due": 20000.00, "currency": "USD"},
+      {"invoice_id": "AI-2002", "invoice_number": "AI-2002", "customer_name": "Acme Industrial Supply Inc", "balance_due": 6750.00, "currency": "USD"},
+      {"invoice_id": "AI-2003", "invoice_number": "AI-2003", "customer_name": "Acme Industrial Supply", "balance_due": 3200.40, "currency": "USD"}
+    ]
+  }
+}

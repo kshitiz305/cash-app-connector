@@ -10,13 +10,23 @@ matching_rules:
     - exact_invoice_reference
     - fuzzy_customer_amount
     - remittance_notes_regex
+  fuzzy_name_threshold: 0.85
+  max_match_attempts: 3
+  remittance_patterns:
+    - pattern: "(?i)\\b(BL-\\d{4})\\b"
+      invoice_group: 1
+    - pattern: "(?i)invoice\\s*#?\\s*(\\d{4})\\b"
+      invoice_group: 1
+      invoice_prefix: "BL-"
 field_mappings:
   payment_date: paid_at
   amount: amount_usd
   customer_name: payer_name
   invoice_reference: invoice_number
+  payment_method: payment_method
   remittance_notes: notes
 exception_routing:
   slack_webhook: "{{SLACK_WEBHOOK_URL}}"
+  email: "{{EXCEPTION_EMAIL}}"
   create_stuut_dispute: true
 sync_schedule: "0 6 * * *"  # daily 6 AM

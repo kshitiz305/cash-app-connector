@@ -1,0 +1,150 @@
+{
+  "report_type": "eval",
+  "customer_id": "bishop-lifting",
+  "config": "customer-a",
+  "erp_type": "netsuite",
+  "generated_at": "2026-12-27T11:07:20Z",
+  "passed": true,
+  "gates": [
+    {
+      "name": "schema_validity",
+      "threshold": 1.0,
+      "actual": 1.0,
+      "pass": true
+    },
+    {
+      "name": "duplicate_recall",
+      "threshold": 1.0,
+      "actual": 1.0,
+      "pass": true
+    },
+    {
+      "name": "match_precision",
+      "threshold": 0.95,
+      "actual": 1.0,
+      "pass": true
+    },
+    {
+      "name": "match_recall",
+      "threshold": 0.9,
+      "actual": 1.0,
+      "pass": true
+    }
+  ],
+  "schema_validation": {
+    "rows": 10,
+    "valid": 10,
+    "invalid": 0,
+    "invalid_rows": [],
+    "pass": true
+  },
+  "duplicate_detection": {
+    "first_pass_ingested": 10,
+    "second_pass_duplicates": 10,
+    "expected_duplicates": 10,
+    "pass": true
+  },
+  "match_accuracy": {
+    "fixture": "evals/fixtures/bishop-lifting/heldout_payments.csv",
+    "labelled": 10,
+    "true_positives": 8,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "true_negatives": 2,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "cases": [
+      {
+        "case_id": "E1",
+        "labelled": true,
+        "expected": "BL-1001",
+        "predicted": "BL-1001",
+        "strategy": "exact_invoice_reference",
+        "confidence": 1.0,
+        "correct": true
+      },
+      {
+        "case_id": "E2",
+        "labelled": true,
+        "expected": "BL-1002",
+        "predicted": "BL-1002",
+        "strategy": "fuzzy_customer_amount",
+        "confidence": 0.9896,
+        "correct": true
+      },
+      {
+        "case_id": "E3",
+        "labelled": true,
+        "expected": "BL-1003",
+        "predicted": "BL-1003",
+        "strategy": "fuzzy_customer_amount",
+        "confidence": 1.0,
+        "correct": true
+      },
+      {
+        "case_id": "E4",
+        "labelled": true,
+        "expected": "BL-1006",
+        "predicted": "BL-1006",
+        "strategy": "remittance_notes_regex",
+        "confidence": 0.95,
+        "correct": true
+      },
+      {
+        "case_id": "E5",
+        "labelled": true,
+        "expected": "BL-1005",
+        "predicted": "BL-1005",
+        "strategy": "fuzzy_customer_amount",
+        "confidence": 1.0,
+        "correct": true
+      },
+      {
+        "case_id": "E6",
+        "labelled": true,
+        "expected": null,
+        "predicted": null,
+        "strategy": null,
+        "confidence": 0.0,
+        "correct": true
+      },
+      {
+        "case_id": "E7",
+        "labelled": true,
+        "expected": null,
+        "predicted": null,
+        "strategy": null,
+        "confidence": 0.0,
+        "correct": true
+      },
+      {
+        "case_id": "E8",
+        "labelled": true,
+        "expected": "BL-1004",
+        "predicted": "BL-1004",
+        "strategy": "fuzzy_customer_amount",
+        "confidence": 1.0,
+        "correct": true
+      },
+      {
+        "case_id": "E9",
+        "labelled": true,
+        "expected": "BL-1007",
+        "predicted": "BL-1007",
+        "strategy": "exact_invoice_reference",
+        "confidence": 1.0,
+        "correct": true
+      },
+      {
+        "case_id": "E10",
+        "labelled": true,
+        "expected": "BL-1008",
+        "predicted": "BL-1008",
+        "strategy": "exact_invoice_reference",
+        "confidence": 1.0,
+        "correct": true
+      }
+    ]
+  }
+}

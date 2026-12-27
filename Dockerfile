@@ -1,0 +1,28 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app/src:/app
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY adapter.py ./
+COPY src ./src
+COPY mock_netsuite ./mock_netsuite
+COPY config ./config
+COPY evals/fixtures ./evals/fixtures
+
+# Non-root runtime user. /state holds SQLite, reports and the mock ERP store.
+RUN useradd --create-home --uid 10001 adapter \
+    && mkdir -p /state/reports /data \
+    && chown -R adapter:adapter /state /app
+USER adapter
+
+VOLUME ["/state"]
+
+ENTRYPOINT ["python", "adapter.py"]
+CMD ["daemon", "--customer", "customer-a"]

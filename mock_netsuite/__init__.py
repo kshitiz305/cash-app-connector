@@ -1,0 +1,1 @@
+"""Mock NetSuite invoice API."""

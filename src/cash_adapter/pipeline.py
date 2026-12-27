@@ -1,0 +1,427 @@
+"""Orchestration: ingest -> match -> reconcile (write-back) -> eval."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from . import notify
+from .erp import MockNetSuiteClient, build_erp_client
+from .matching import MatchingEngine
+from .schema import make_payment_id, map_row, validate_record
+from .sources import RawFile, fetch_files, parse_payment_file
+from .storage import Storage, utcnow
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+# --------------------------------------------------------------------- ingest
+def _payment_from_row(row: Any) -> dict:
+    return {
+        "payment_id": row["payment_id"],
+        "paid_at": row["paid_at"],
+        "amount_usd": float(row["amount_usd"]),
+        "payer_name": row["payer_name"],
+        "invoice_number": row["invoice_number"] or "",
+        "payment_method": row["payment_method"] or "",
+        "notes": row["notes"] or "",
+    }
+
+
+def ingest_files(cfg: Any, store: Storage, files: list[RawFile], logger: logging.Logger) -> dict:
+    summary: dict[str, Any] = {"files": [], "rows": 0, "ingested": 0, "duplicates": 0, "rejected": 0, "skipped_files": []}
+    for raw in files:
+        sha = hashlib.sha256(raw.data).hexdigest()
+        if store.file_already_processed(cfg.customer_id, raw.name, sha):
+            summary["skipped_files"].append(raw.name)
+            logger.info("file already processed; skipping", extra={"event": "ingest.skip_file", "customer_id": cfg.customer_id, "file": raw.name})
+            continue
+        try:
+            rows = parse_payment_file(raw)
+        except Exception as exc:  # noqa: BLE001
+            summary["skipped_files"].append(raw.name)
+            logger.error("cannot parse payment file", extra={"event": "ingest.parse_error", "customer_id": cfg.customer_id, "file": raw.name, "error": str(exc)})
+            continue
+        file_summary = {"file": raw.name, "rows": len(rows), "ingested": 0, "duplicates": 0, "rejected": 0}
+        for index, raw_row in enumerate(rows):
+            row_number = index + 2  # header is row 1
+            record, errors = validate_record(map_row(raw_row, cfg.field_mappings))
+            if errors:
+                store.record_rejected(cfg.customer_id, raw.name, row_number, json.dumps(raw_row, default=str), errors)
+                file_summary["rejected"] += 1
+                logger.warning("payment row rejected by schema validation", extra={"event": "ingest.reject", "customer_id": cfg.customer_id, "file": raw.name, "row": row_number, "errors": errors})
+                continue
+            record["payment_id"] = make_payment_id(cfg.customer_id, record)
+            outcome = store.insert_payment(cfg.customer_id, record, raw.name)
+            if outcome == "duplicate":
+                file_summary["duplicates"] += 1
+                logger.warning("duplicate payment detected; not ingested again", extra={"event": "ingest.duplicate", "customer_id": cfg.customer_id, "file": raw.name, "row": row_number, "payment_id": record["payment_id"]})
+            else:
+                file_summary["ingested"] += 1
+                logger.info("payment ingested", extra={"event": "ingest.payment", "customer_id": cfg.customer_id, "file": raw.name, "row": row_number, "payment_id": record["payment_id"], "amount_usd": record["amount_usd"], "invoice_number": record["invoice_number"]})
+        store.record_file(cfg.customer_id, raw.name, sha, len(rows))
+        summary["files"].append(file_summary)
+        for key in ("rows", "ingested", "duplicates", "rejected"):
+            summary[key] += file_summary[key]
+    logger.info("ingest finished", extra={"event": "ingest.summary", "customer_id": cfg.customer_id, "files": len(files), "rows": summary["rows"], "ingested": summary["ingested"], "duplicates": summary["duplicates"], "rejected": summary["rejected"]})
+    return summary
+
+
+# ---------------------------------------------------------------------- match
+def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -> dict:
+    invoices = erp.get_open_invoices(cfg.customer_id)
+    engine = MatchingEngine(cfg, invoices)
+    pending = store.pending_payments(cfg.customer_id)
+    summary: dict[str, Any] = {
+        "attempted": 0,
+        "matched": 0,
+        "unmatched": 0,
+        "dead_letter": 0,
+        "by_strategy": {},
+        "open_invoices": len(invoices),
+        "matched_payments": [],
+        "unmatched_payments": [],
+    }
+    for row in pending:
+        payment = _payment_from_row(row)
+        result = engine.match(payment)
+        summary["attempted"] += 1
+        if result.matched:
+            store.mark_matched(cfg.customer_id, payment["payment_id"], result)
+            summary["matched"] += 1
+            summary["by_strategy"][result.strategy] = summary["by_strategy"].get(result.strategy, 0) + 1
+            summary["matched_payments"].append({
+                "payment_id": payment["payment_id"],
+                "payer_name": payment["payer_name"],
+                "paid_at": payment["paid_at"],
+                "amount_usd": payment["amount_usd"],
+                "invoice_number": result.invoice_number,
+                "strategy": result.strategy,
+                "confidence": result.confidence,
+                "difference": result.difference,
+                "detail": result.detail,
+            })
+            logger.info("payment matched", extra={"event": "match.matched", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "invoice_number": result.invoice_number, "strategy": result.strategy, "confidence": result.confidence})
+        else:
+            dlq_status = store.mark_unmatched(
+                cfg.customer_id,
+                payment["payment_id"],
+                row["source_file"],
+                json.dumps(payment),
+                result.reason,
+                cfg.matching_rules.max_match_attempts,
+            )
+            summary["unmatched"] += 1
+            if dlq_status == "dead_letter":
+                summary["dead_letter"] += 1
+            summary["unmatched_payments"].append({
+                "payment_id": payment["payment_id"],
+                "payer_name": payment["payer_name"],
+                "paid_at": payment["paid_at"],
+                "amount_usd": payment["amount_usd"],
+                "invoice_number": payment["invoice_number"],
+                "reason": result.reason,
+                "dlq_status": dlq_status,
+                "attempts": store.get_dlq_attempts(payment["payment_id"]),
+            })
+            logger.warning("payment unmatched; sent to DLQ", extra={"event": "match.unmatched", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "reason": result.reason, "dlq_status": dlq_status})
+    logger.info("match finished", extra={"event": "match.summary", "customer_id": cfg.customer_id, "attempted": summary["attempted"], "matched": summary["matched"], "unmatched": summary["unmatched"], "by_strategy": summary["by_strategy"]})
+    return summary
+
+
+# ------------------------------------------------------------------ write-back
+def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -> dict:
+    rows = store.matched_pending_writeback(cfg.customer_id)
+    updated = 0
+    errors: list[dict] = []
+    for match in rows:
+        try:
+            response = erp.apply_payment(
+                cfg.customer_id,
+                match["payment_id"],
+                match["invoice_number"],
+                float(match["amount_applied"]),
+                match["paid_at"],
+            )
+            store.record_writeback(
+                match["payment_id"],
+                cfg.customer_id,
+                match["invoice_number"],
+                str(response.get("invoice_status", "payment_applied")),
+                str(response.get("application_id") or response.get("payment_id") or ""),
+            )
+            updated += 1
+            logger.info("invoice marked payment_applied", extra={"event": "writeback.applied", "customer_id": cfg.customer_id, "payment_id": match["payment_id"], "invoice_number": match["invoice_number"], "invoice_status": response.get("invoice_status")})
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"payment_id": match["payment_id"], "invoice_number": match["invoice_number"], "error": str(exc)})
+            logger.error("write-back failed", extra={"event": "writeback.error", "customer_id": cfg.customer_id, "payment_id": match["payment_id"], "invoice_number": match["invoice_number"], "error": str(exc)})
+    return {"invoices_updated": updated, "errors": errors}
+
+
+def route_unmatched(cfg: Any, store: Storage, erp: Any, env: Mapping[str, str], match_summary: dict, logger: logging.Logger) -> dict:
+    """Create exception records for unmatched amounts and notify the routing channels."""
+    unmatched = match_summary.get("unmatched_payments", [])
+    created = 0
+    routing = cfg.exception_routing
+    for item in unmatched:
+        if store.exception_exists(item["payment_id"]):
+            continue
+        payload = dict(item)
+        routed_to: list[str] = []
+        exception_id = f"LOCAL-{item['payment_id'][-8:]}"
+        if routing.create_stuut_dispute:
+            try:
+                record = erp.create_exception(cfg.customer_id, payload)
+                exception_id = str(record.get("exception_id", exception_id))
+                routed_to.append("stuut_dispute")
+            except Exception as exc:  # noqa: BLE001
+                logger.error("could not create Stuut dispute record", extra={"event": "exception.error", "customer_id": cfg.customer_id, "payment_id": item["payment_id"], "error": str(exc)})
+        if not routed_to:
+            routed_to.append("local_only")
+        store.record_exception(exception_id, cfg.customer_id, item["payment_id"], json.dumps(payload), ",".join(routed_to))
+        created += 1
+        logger.warning("exception record created", extra={"event": "exception.created", "customer_id": cfg.customer_id, "exception_id": exception_id, "payment_id": item["payment_id"], "routed_to": routed_to})
+
+    channels: list[str] = []
+    if unmatched and (routing.slack_webhook or routing.email):
+        lines = [
+            f"Cash application exception: {cfg.customer_id}",
+            f"Unmatched payments this run: {len(unmatched)}",
+        ]
+        for item in unmatched:
+            lines.append(
+                f"- {item['paid_at']} | {item['payer_name']} | ${item['amount_usd']:.2f} | ref={item['invoice_number'] or '-'} | {item['dlq_status']} | {item['reason']}"
+            )
+        text = "\n".join(lines)
+        if routing.slack_webhook and notify.send_slack(routing.slack_webhook, text, logger=logger):
+            channels.append("slack")
+        if routing.email and notify.send_email(env, routing.email, f"[Stuut] Unmatched payments - {cfg.customer_id}", text, logger=logger):
+            channels.append("email")
+    return {"exceptions_created": created, "channels": channels}
+
+
+# ------------------------------------------------------------------ reconcile
+def reconcile(
+    cfg: Any,
+    env: Mapping[str, str],
+    config_name: str,
+    *,
+    write_back: bool = False,
+    logger: Optional[logging.Logger] = None,
+    store: Optional[Storage] = None,
+    erp: Any = None,
+    files: Optional[list[RawFile]] = None,
+) -> dict:
+    logger = logger or logging.getLogger("cash_adapter.pipeline")
+    store = store or Storage(env.get("DB_PATH", "data/adapter.sqlite"))
+    erp = erp or build_erp_client(cfg, env, logger)
+    run_at = utcnow()
+
+    if files is None:
+        files = fetch_files(cfg, env)
+    ingest_summary = ingest_files(cfg, store, files, logger)
+    match_summary = match_payments(cfg, store, erp, logger)
+
+    write_back_summary: dict[str, Any] = {"enabled": write_back, "invoices_updated": 0, "errors": []}
+    routing_summary: dict[str, Any] = {"exceptions_created": 0, "channels": []}
+    if write_back:
+        write_back_summary.update(write_back_matched(cfg, store, erp, logger))
+        routing_summary = route_unmatched(cfg, store, erp, env, match_summary, logger)
+
+    report = {
+        "report_type": "reconciliation",
+        "customer_id": cfg.customer_id,
+        "config": config_name,
+        "run_at": run_at,
+        "ingest": ingest_summary,
+        "match": {k: v for k, v in match_summary.items() if k not in ("matched_payments", "unmatched_payments")},
+        "write_back": write_back_summary,
+        "summary": {
+            "matched": match_summary["matched"],
+            "unmatched": match_summary["unmatched"],
+            "exceptions": routing_summary["exceptions_created"],
+            "duplicates": ingest_summary["duplicates"],
+            "rejected": ingest_summary["rejected"],
+        },
+        "channels": routing_summary["channels"],
+        "matched_payments": match_summary["matched_payments"],
+        "unmatched_payments": match_summary["unmatched_payments"],
+        "dlq": [
+            {
+                "payment_id": row["payment_id"],
+                "status": row["status"],
+                "attempts": row["attempts"],
+                "reason": row["reason"],
+            }
+            for row in store.get_dlq(cfg.customer_id)
+        ],
+        "totals": store.counts(cfg.customer_id),
+    }
+
+    reports_dir = Path(env.get("REPORTS_DIR", "reports"))
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    stamp = run_at.replace(":", "").replace("-", "")
+    report_path = reports_dir / f"reconciliation_{config_name}_{stamp}.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (reports_dir / f"latest_{config_name}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    report["report_path"] = str(report_path)
+    logger.info("reconciliation finished", extra={"event": "reconcile.summary", "customer_id": cfg.customer_id, "report_path": str(report_path), **report["summary"]})
+    return report
+
+
+# ----------------------------------------------------------------------- eval
+def _write_json(path: os.PathLike | str, payload: dict) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return target
+
+
+def eval_run(
+    cfg: Any,
+    env: Mapping[str, str],
+    config_name: str,
+    *,
+    logger: Optional[logging.Logger] = None,
+    report_path: Optional[os.PathLike | str] = None,
+) -> dict:
+    """Run the quality gates against the held-out sample and write eval_report.json."""
+    logger = logger or logging.getLogger("cash_adapter.pipeline")
+    target_path = Path(report_path or env.get("EVAL_REPORT_PATH", "eval_report.json"))
+    report: dict[str, Any] = {
+        "report_type": "eval",
+        "customer_id": cfg.customer_id,
+        "config": config_name,
+        "erp_type": cfg.erp_type,
+        "generated_at": utcnow(),
+        "passed": False,
+        "gates": [],
+    }
+
+    fixture_dir = REPO_ROOT / "evals" / "fixtures" / cfg.customer_id
+    fixture_candidates = sorted(fixture_dir.glob("heldout_payments.*")) if fixture_dir.is_dir() else []
+    labels_path = fixture_dir / "labels.json"
+    if not fixture_candidates or not labels_path.is_file():
+        report["error"] = f"held-out fixture or labels.json not found in {fixture_dir}"
+        _write_json(target_path, report)
+        logger.error("eval fixture missing", extra={"event": "eval.missing_fixture", "customer_id": cfg.customer_id, "path": str(fixture_dir)})
+        return report
+
+    fixture_path = fixture_candidates[0]
+    labels: dict[str, Optional[str]] = json.loads(labels_path.read_text(encoding="utf-8"))
+    data = fixture_path.read_bytes()
+    rows = parse_payment_file(RawFile(fixture_path.name, data))
+
+    # Gate 1: schema validation on every record.
+    valid_records: list[dict] = []
+    invalid_rows: list[dict] = []
+    for index, raw_row in enumerate(rows):
+        record, errors = validate_record(map_row(raw_row, cfg.field_mappings))
+        case_id = str(raw_row.get("case_id") or raw_row.get("CaseId") or index + 1).strip()
+        if errors:
+            invalid_rows.append({"row": index + 2, "case_id": case_id, "errors": errors})
+            continue
+        record["payment_id"] = make_payment_id(cfg.customer_id, record)
+        record["case_id"] = case_id
+        valid_records.append(record)
+    total_rows = len(rows)
+    valid_count = len(valid_records)
+    schema_pass = total_rows > 0 and valid_count == total_rows
+    report["schema_validation"] = {
+        "rows": total_rows,
+        "valid": valid_count,
+        "invalid": len(invalid_rows),
+        "invalid_rows": invalid_rows,
+        "pass": schema_pass,
+    }
+
+    # Gate 2: duplicate detection. Ingest the same content twice into a fresh store.
+    dup_store = Storage(":memory:")
+    pass1 = ingest_files(cfg, dup_store, [RawFile("eval_pass_1" + fixture_path.suffix, data)], logger)
+    pass2 = ingest_files(cfg, dup_store, [RawFile("eval_pass_2" + fixture_path.suffix, data)], logger)
+    dup_store.close()
+    expected_duplicates = valid_count
+    duplicate_pass = pass1["ingested"] == valid_count and pass2["duplicates"] == expected_duplicates
+    report["duplicate_detection"] = {
+        "first_pass_ingested": pass1["ingested"],
+        "second_pass_duplicates": pass2["duplicates"],
+        "expected_duplicates": expected_duplicates,
+        "pass": duplicate_pass,
+    }
+
+    # Gate 3: match accuracy against the manually matched labels.
+    with tempfile.TemporaryDirectory() as tmp:
+        client = MockNetSuiteClient(Path(tmp) / "mock_netsuite.json", REPO_ROOT / "mock_netsuite" / "invoices.json")
+        engine = MatchingEngine(cfg, client.get_open_invoices(cfg.customer_id))
+        tp = fp = fn = tn = labelled = 0
+        cases: list[dict] = []
+        for record in valid_records:
+            result = engine.match(record)
+            predicted = result.invoice_number if result.matched else None
+            case_id = record["case_id"]
+            if case_id not in labels:
+                cases.append({"case_id": case_id, "labelled": False, "predicted": predicted, "strategy": result.strategy})
+                continue
+            labelled += 1
+            expected = labels[case_id]
+            if expected is None:
+                correct = predicted is None
+                if predicted is None:
+                    tn += 1
+                else:
+                    fp += 1
+            else:
+                correct = predicted == expected
+                if predicted == expected:
+                    tp += 1
+                elif predicted is None:
+                    fn += 1
+                else:
+                    fp += 1
+                    fn += 1
+            cases.append({
+                "case_id": case_id,
+                "labelled": True,
+                "expected": expected,
+                "predicted": predicted,
+                "strategy": result.strategy,
+                "confidence": result.confidence,
+                "correct": correct,
+            })
+
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+    min_precision = float(env.get("EVAL_MIN_PRECISION", "0.95"))
+    min_recall = float(env.get("EVAL_MIN_RECALL", "0.90"))
+    report["match_accuracy"] = {
+        "fixture": str(fixture_path.relative_to(REPO_ROOT)),
+        "labelled": labelled,
+        "true_positives": tp,
+        "false_positives": fp,
+        "false_negatives": fn,
+        "true_negatives": tn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "cases": cases,
+    }
+
+    gates = [
+        {"name": "schema_validity", "threshold": 1.0, "actual": round(valid_count / total_rows, 4) if total_rows else 0.0, "pass": schema_pass},
+        {"name": "duplicate_recall", "threshold": 1.0, "actual": round(pass2["duplicates"] / expected_duplicates, 4) if expected_duplicates else 0.0, "pass": duplicate_pass},
+        {"name": "match_precision", "threshold": min_precision, "actual": round(precision, 4), "pass": precision >= min_precision},
+        {"name": "match_recall", "threshold": min_recall, "actual": round(recall, 4), "pass": recall >= min_recall},
+    ]
+    report["gates"] = gates
+    report["passed"] = all(gate["pass"] for gate in gates)
+    _write_json(target_path, report)
+    report["report_path"] = str(target_path)
+    logger.info("eval finished", extra={"event": "eval.summary", "customer_id": cfg.customer_id, "passed": report["passed"], "precision": round(precision, 4), "recall": round(recall, 4), "report_path": str(target_path)})
+    return report

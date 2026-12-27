@@ -1,0 +1,8 @@
+payment_date,amount,customer_name,invoice_reference,payment_method,remittance_notes
+2026-12-18,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001
+2026-12-18,8420.00,Bishop Lifting Products,,ACH,Monthly payment
+2026-12-19,1500.00,BLP Holdings LLC,,Check,Per remittance advice BL-1006
+2026-12-19,777.77,Unknown Payer,BL-9999,Check,No matching invoice
+2026-12-18,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001
+not-a-date,abc,Bishop Lifting Products,BL-1004,ACH,Bad row
+2026-12-20,2200.00,Bishop Lifting Products,BL-1004,ACH,Final payment

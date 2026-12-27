@@ -1,0 +1,41 @@
+services:
+  adapter:
+    build: .
+    image: stuut-cash-app-adapter:latest
+    container_name: stuut-cash-app-adapter
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Payment files (read-only). "local" reads SFTP_LOCAL_DIR instead of a remote server.
+      SFTP_HOST: ${SFTP_HOST:-local}
+      SFTP_LOCAL_DIR: /data
+      DB_PATH: /state/adapter.sqlite
+      MOCK_NETSUITE_DATA: /state/mock_netsuite.json
+      REPORTS_DIR: /state/reports
+      EVAL_REPORT_PATH: /state/eval_report.json
+      CONFIG_DIR: /app/config
+    volumes:
+      - ./sample_data:/data:ro
+      - adapter_state:/state
+    restart: unless-stopped
+    # Runs reconcile (with write-back) at start, then on the customer's cron.
+    command: ["daemon", "--customer", "customer-a", "--run-now"]
+
+  # Optional: inspect the simulated NetSuite API over HTTP on :8100
+  # docker compose --profile demo up
+  mock-netsuite:
+    image: stuut-cash-app-adapter:latest
+    profiles: ["demo"]
+    environment:
+      MOCK_NETSUITE_PORT: "8100"
+      MOCK_NETSUITE_DATA: /state/mock_netsuite_server.json
+    volumes:
+      - mock_netsuite_state:/state
+    ports:
+      - "8100:8100"
+    command: ["python", "mock_netsuite/server.py"]
+
+volumes:
+  adapter_state:
+  mock_netsuite_state:

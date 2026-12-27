@@ -2,6 +2,7 @@
 .env
 *.pem
 *.key
+keys/
 
 # Python
 __pycache__/
@@ -15,7 +16,8 @@ venv/
 *.sqlite
 *.sqlite3
 *.db
-data/
+data/*
+!data/sample_payment.csv
 logs/
 reports/
 out/

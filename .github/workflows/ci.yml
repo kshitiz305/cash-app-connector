@@ -23,3 +23,50 @@ jobs:
 
       - name: Run tests
         run: python -m pytest evals -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t stuut-cash-app-adapter:latest .
+
+      - name: Validate compose file
+        run: docker compose config -q
+
+      - name: Start service
+        run: |
+          # Smoke-test values only. No secrets are stored in the repo or the image.
+          cat > .env <<'EOF'
+          NETSUITE_REALM_ID=1234567_SB1
+          SAP_ACCOUNT_ID=ACME-PROD-01
+          LOG_LEVEL=INFO
+          EOF
+          docker compose up -d --no-build adapter
+
+      - name: Smoke test service
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Status}}' stuut-cash-app-adapter 2>/dev/null || echo missing)
+            if [ "$status" = "exited" ] || [ "$status" = "dead" ]; then
+              echo "adapter container stopped during startup (status: $status)"
+              docker compose logs adapter
+              exit 1
+            fi
+            if docker compose logs adapter 2>&1 | grep -q '"event": "daemon.run_complete"'; then
+              # The first reconcile run finished and the container is still running.
+              docker compose exec -T adapter test -f /state/reports/latest_customer-a.json
+              echo "smoke test passed"
+              docker compose logs adapter | tail -n 20
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "timed out waiting for the first daemon run"
+          docker compose logs adapter
+          exit 1
+
+      - name: Stop services
+        if: always()
+        run: docker compose down -v

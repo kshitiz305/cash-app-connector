@@ -231,6 +231,37 @@ def test_list_dlq_cli_handles_unreadable_payload(tmp_path):
     assert row["attempts"] == 1 and row["reason"] == "broken payload"
 
 
+def test_list_dlq_cli_status_filter_shows_only_requested_rows(tmp_path):
+    env = _cli_env(tmp_path)
+    store = Storage(env["DB_PATH"])
+    open_payload = json.dumps({"payment_id": "pay_open", "amount_usd": 100.0, "payer_name": "Open Payer"})
+    dead_payload = json.dumps({"payment_id": "pay_dead", "amount_usd": 200.0, "payer_name": "Dead Payer"})
+    store.mark_unmatched("bishop-lifting", "pay_open", "payment_a.csv", open_payload, "no open invoice", 3)
+    store.mark_unmatched("bishop-lifting", "pay_dead", "payment_b.csv", dead_payload, "max attempts reached", 1)
+    store.close()
+    cli = ROOT / "adapter.py"
+
+    full = _last_json(_run(cli, env, "list-dlq", "--customer", "customer-a").stdout)
+    assert full["count"] == 2 and full["status"] == "all"
+
+    open_only = _run(cli, env, "list-dlq", "--customer", "customer-a", "--status", "open")
+    assert open_only.returncode == 0, open_only.stderr
+    payload = _last_json(open_only.stdout)
+    assert payload["status"] == "open" and payload["count"] == 1
+    assert [row["payment_id"] for row in payload["rows"]] == ["pay_open"]
+    assert payload["rows"][0]["status"] == "open"
+
+    dead_only = _run(cli, env, "list-dlq", "--customer", "customer-a", "--status", "dead_letter")
+    assert dead_only.returncode == 0, dead_only.stderr
+    payload = _last_json(dead_only.stdout)
+    assert payload["status"] == "dead_letter" and payload["count"] == 1
+    assert [row["payment_id"] for row in payload["rows"]] == ["pay_dead"]
+    assert payload["rows"][0]["status"] == "dead_letter"
+
+    bad = _run(cli, env, "list-dlq", "--customer", "customer-a", "--status", "closed")
+    assert bad.returncode == 2
+
+
 def test_demo_fallback_uses_tracked_sample_when_no_local_files(tmp_path):
     env = _cli_env(tmp_path, SFTP_LOCAL_DIR=str(tmp_path / "missing-payment-drop"))
     result = _run(ROOT / "src" / "adapter.py", env, "ingest", "--customer", "customer-a")

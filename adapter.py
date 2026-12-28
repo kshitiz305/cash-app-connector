@@ -77,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
             run_group.add_argument("--run-now", dest="run_now", action="store_true", default=True, help="run reconciliation at start (default)")
             run_group.add_argument("--no-run-now", dest="run_now", action="store_false", help="wait for the first scheduled run instead of running at start")
             p.add_argument("--no-write-back", action="store_true", help="run reconciliation without ERP write-back")
+        if name == "list-dlq":
+            p.add_argument(
+                "--status",
+                choices=("open", "dead_letter"),
+                default=None,
+                help="show only rows with this status (default: open and dead_letter)",
+            )
         if name == "close-dlq":
             p.add_argument("--payment-id", action="append", required=True, help="DLQ payment_id to close after review; repeat the flag for several rows")
             p.add_argument("--note", default=None, help="short review note stored as the resolution")
@@ -147,8 +154,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "list-dlq":
             store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
-            rows = store.dlq_entries(cfg.customer_id)
-            print(json.dumps({"command": "list-dlq", **_customer(cfg, config_name), "count": len(rows), "rows": rows}))
+            statuses = (args.status,) if args.status else ("open", "dead_letter")
+            rows = store.dlq_entries(cfg.customer_id, statuses)
+            print(json.dumps({
+                "command": "list-dlq",
+                **_customer(cfg, config_name),
+                "status": args.status or "all",
+                "count": len(rows),
+                "rows": rows,
+            }))
             return 0
 
         if args.command == "close-dlq":

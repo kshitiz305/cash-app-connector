@@ -63,6 +63,7 @@ Key design points:
   rows, so a payment or leftover recovers by itself when a matching invoice
   appears.   Operators can inspect open and dead-letter rows with `adapter.py list-dlq`
   (amount, attempts, reason) and close a reviewed row with `adapter.py close-dlq`.
+  `list-dlq --status open` or `list-dlq --status dead_letter` filters the list.
 - **Write-back is idempotent.** Each payment-to-invoice application is tracked
   in `write_backs` by `payment_id` + `invoice_number`. A short-lived claim stops
   two runs from sending the same application at once, and every ERP call carries

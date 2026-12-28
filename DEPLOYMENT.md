@@ -232,10 +232,13 @@ overrides variables that are already set.
   attempts, reason, payer and source file (no SQLite access needed):
   ```bash
   python adapter.py list-dlq --customer customer-a
+  python adapter.py list-dlq --customer customer-a --status dead_letter
   ```
   In Docker use `docker compose run --rm adapter list-dlq --customer customer-a`.
-  Recovered and closed rows are not listed. Rows with unreadable payloads are
-  still listed with `amount_usd: null`.
+  Optional `--status open` or `--status dead_letter` shows only rows with that
+  status. Without `--status`, open and dead-letter rows are listed. Recovered
+  and closed rows are not listed. Rows with unreadable payloads are still
+  listed with `amount_usd: null`.
 - **Manual close.** After an operator reviews a leftover or unmatched row
   (write-off, refund, credit note), close it:
   ```bash

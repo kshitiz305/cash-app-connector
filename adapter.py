@@ -147,30 +147,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "list-dlq":
             store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
-            rows: list[dict] = []
-            for row in store.dlq_by_status(cfg.customer_id):
-                try:
-                    payload = json.loads(row["payload"])
-                except (ValueError, TypeError):
-                    payload = {}
-                if not isinstance(payload, dict):
-                    payload = {}
-                amount = payload.get("amount_usd")
-                rows.append({
-                    "payment_id": row["payment_id"],
-                    "status": row["status"],
-                    "attempts": row["attempts"],
-                    "amount_usd": float(amount) if isinstance(amount, (int, float)) else None,
-                    "payer_name": payload.get("payer_name"),
-                    "paid_at": payload.get("paid_at"),
-                    "invoice_number": payload.get("invoice_number"),
-                    "kind": payload.get("kind"),
-                    "action": payload.get("action"),
-                    "source_payment_id": payload.get("source_payment_id"),
-                    "source_file": row["source_file"],
-                    "reason": row["reason"],
-                    "resolution": row["resolution"],
-                })
+            rows = store.dlq_entries(cfg.customer_id)
             print(json.dumps({"command": "list-dlq", **_customer(cfg, config_name), "count": len(rows), "rows": rows}))
             return 0
 

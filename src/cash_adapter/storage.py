@@ -398,11 +398,7 @@ class Storage:
             return status, attempts
 
     def get_dlq(self, customer_id: str) -> list[sqlite3.Row]:
-        with self._lock:
-            return self._conn.execute(
-                "SELECT * FROM unmatched_payments WHERE customer_id=? ORDER BY created_at, payment_id",
-                (customer_id,),
-            ).fetchall()
+        return self.dlq_by_status(customer_id, ("open", "dead_letter", "recovered", "closed"))
 
     def dlq_by_status(self, customer_id: str, statuses: tuple[str, ...] = ("open", "dead_letter")) -> list[sqlite3.Row]:
         if not statuses:
@@ -414,6 +410,34 @@ class Storage:
                 "ORDER BY created_at, payment_id",
                 (customer_id, *statuses),
             ).fetchall()
+
+    def dlq_entries(self, customer_id: str, statuses: tuple[str, ...] = ("open", "dead_letter")) -> list[dict]:
+        """DLQ rows formatted for reporting/CLI output (unreadable payloads yield nulls)."""
+        entries: list[dict] = []
+        for row in self.dlq_by_status(customer_id, statuses):
+            try:
+                payload = json.loads(row["payload"])
+            except (ValueError, TypeError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            amount = payload.get("amount_usd")
+            entries.append({
+                "payment_id": row["payment_id"],
+                "status": row["status"],
+                "attempts": row["attempts"],
+                "amount_usd": float(amount) if isinstance(amount, (int, float)) else None,
+                "payer_name": payload.get("payer_name"),
+                "paid_at": payload.get("paid_at"),
+                "invoice_number": payload.get("invoice_number"),
+                "kind": payload.get("kind"),
+                "action": payload.get("action"),
+                "source_payment_id": payload.get("source_payment_id"),
+                "source_file": row["source_file"],
+                "reason": row["reason"],
+                "resolution": row["resolution"],
+            })
+        return entries
 
     # ------------------------------------------------------------ matches
     def matched_pending_writeback(self, customer_id: str) -> list[sqlite3.Row]:

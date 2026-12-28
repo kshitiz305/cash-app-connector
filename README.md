@@ -61,17 +61,19 @@ Key design points:
   reason, resolution note and status (`open`, `dead_letter`, `recovered`,
   `closed`). Each `match` or `reconcile` run retries the DLQ, including leftover
   rows, so a payment or leftover recovers by itself when a matching invoice
-  appears. An operator can close a reviewed row with `adapter.py close-dlq`.
+  appears.   Operators can inspect open and dead-letter rows with `adapter.py list-dlq`
+  (amount, attempts, reason) and close a reviewed row with `adapter.py close-dlq`.
 - **Write-back is idempotent.** Each payment-to-invoice application is sent to
   the ERP once (tracked in `write_backs` by `payment_id` + `invoice_number`, and
-  the mock ERP also de-duplicates by that pair).
+  the mock ERP also de-duplicates by that pair). When a recovered payment or
+  leftover is written back, the open ERP exception is resolved too.
 - **Quality gates before go-live.** `eval` checks schema validity, duplicate
   detection and precision/recall against a held-out, manually matched sample.
 
 ## Repository layout
 
 ```
-adapter.py                    CLI entry point
+adapter.py                    the single CLI entry point (src/adapter.py forwards to it); list-dlq shows open and dead-letter rows
 config/customer-a.yaml        Bishop Lifting (NetSuite, CSV, 2.0% tolerance, 3 strategies, leftover -> exception)
 config/customer-b.yaml        Acme Industrial (SAP, XLSX, 0.5% tolerance, 2 strategies, leftover -> DLQ)
 src/cash_adapter/
@@ -85,8 +87,12 @@ src/cash_adapter/
   notify.py                   Slack webhook + SMTP email routing
   retry.py                    exponential backoff for 429 / 5xx
   daemon.py                   cron scheduler (sync_schedule)
-mock_netsuite/                simulated NetSuite API (backend + optional HTTP server)
-evals/test_match.py           21 pytest checks (quality gates)
+mock_netsuite/server.py       optional HTTP mock server over the same seed and client
+src/mock_netsuite/            seeded simulated NetSuite client used by the CLI and evals
+  netsuite_client.py          get_open_invoices, apply_payment, create_exception, resolve_exception
+  data.json                   seed invoices: 20 Bishop Lifting + 7 Acme Industrial
+evals/test_match.py           quality gate checks (21 tests)
+evals/test_resilience.py      CLI, demo fallback, failure-path, and exception-resolution checks (24 tests)
 evals/fixtures/<customer_id>/ held-out payments + labels
 sample_data/                  demo payment file for Bishop Lifting
 Dockerfile, docker-compose.yml
@@ -123,11 +129,18 @@ export NETSUITE_REALM_ID=1234567_SB1 SFTP_HOST=local SFTP_LOCAL_DIR=sample_data 
 .venv/bin/python adapter.py match           --customer customer-a
 .venv/bin/python adapter.py reconcile       --customer customer-a --write-back
 .venv/bin/python adapter.py eval            --customer customer-a
+.venv/bin/python adapter.py list-dlq        --customer customer-a
 .venv/bin/python adapter.py close-dlq       --customer customer-a --payment-id '<id>' --note 'reviewed'
 ```
 
 `--customer` accepts the file stem (`customer-a`) or the `customer_id`
 (`bishop-lifting`).
+
+There is one CLI and one pipeline implementation. `ingest` writes the
+validated rows to the unified store (`DB_PATH`, default `data/adapter.sqlite`)
+and also to the `raw_payments` table in `data/<customer>.db` next to `DB_PATH`
+(for example `data/customer-a.db` from the repo root).
+`python src/adapter.py ...` forwards to the same CLI and uses the same database.
 
 Output: logs are JSON lines on stdout. The last line of each CLI command is the
 machine-readable result. With `LOG_LEVEL=WARNING` only the result line appears.

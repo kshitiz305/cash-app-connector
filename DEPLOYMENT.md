@@ -25,7 +25,7 @@ Copy `.env.example` to `.env` and fill it. `.env` is git-ignored.
 |---|---|---|---|
 | `NETSUITE_REALM_ID` | yes (customer-a) | `config/customer-a.yaml` | NetSuite realm id |
 | `SAP_ACCOUNT_ID` | yes (customer-b) | `config/customer-b.yaml` | ERP account id for SAP config |
-| `SFTP_HOST` | yes | both configs | SFTP host. `local` reads a local folder (demo) |
+| `SFTP_HOST` | yes | both configs | SFTP host. `local` reads a local folder (demo); if local mode has no matching file, it falls back to the tracked `data/sample_payment.csv` |
 | `SFTP_LOCAL_DIR` | local mode | `sources.py` | root folder for `SFTP_HOST=local`; files are read from `<root>/<sftp_directory>` |
 | `SFTP_PORT` | no (22) | `sources.py` | SFTP port |
 | `SFTP_USERNAME` / `SFTP_PASSWORD` | remote SFTP | `sources.py` | SFTP login |
@@ -123,7 +123,11 @@ Optional: inspect the simulated ERP API over HTTP:
 ```bash
 docker compose --profile demo up -d mock-netsuite
 curl "http://localhost:8100/invoice?customer=bishop-lifting"
+curl "http://localhost:8100/exceptions?customer=bishop-lifting"
 ```
+
+The mock API also accepts `POST /exception/resolve` with `customer_id`,
+`exception_id` and `resolution` to close an exception record.
 
 ## 4. Local run (no Docker)
 
@@ -172,7 +176,7 @@ overrides variables that are already set.
    - `evals/fixtures/<customer_id>/labels.json` mapping `case_id` to the
      expected invoice number, or `null` when no match is correct.
 6. Run `python adapter.py eval --customer customer-c`. It must exit 0.
-7. Add seed invoices to `mock_netsuite/invoices.json` for local dry runs.
+7. Add seed invoices to `src/mock_netsuite/data.json` for local dry runs.
 8. Start it: add a compose service or run
    `docker compose run --rm adapter daemon --customer customer-c`.
 9. Watch the first run in the logs and read
@@ -182,6 +186,10 @@ overrides variables that are already set.
 
 ### Reports and logs
 
+- `adapter.py ingest` writes validated rows to `raw_payments` in
+  `data/<config>.db` next to `DB_PATH` (from the repo root:
+  `data/customer-a.db`). The unified DB at `DB_PATH` is still used by
+  `match`, `reconcile`, and the other commands.
 - Every reconcile writes `reports/reconciliation_<config>_<UTC>.json` and
   `reports/latest_<config>.json` with `summary` (`matched`, `unmatched`,
   `leftovers`, `exceptions`, `duplicates`, `rejected`), per-payment detail
@@ -191,7 +199,7 @@ overrides variables that are already set.
   other fields. Example events: `ingest.payment`, `ingest.duplicate`,
   `match.matched`, `match.unmatched`, `match.leftover`, `match.leftover_retry`,
   `match.leftover_recovered`, `writeback.applied`, `exception.created`,
-  `erp.retry`.
+  `exception.resolved`, `exception.resolve_error`, `erp.retry`.
 
 ### Dead-letter queue (unmatched payments)
 
@@ -215,9 +223,19 @@ overrides variables that are already set.
     `dead_letter` at `max_match_attempts`. It is retried again on later runs.
   - A leftover created in the current run is not retried in that same run. It
     starts at `attempts = 1`.
-  - If an exception record was already created for the leftover, recovering
-    the leftover does not close that ERP exception (the adapter has no
-    resolve-exception call). Close it in NetSuite or the dispute tool.
+  - When a recovered payment (or leftover) is written back with
+    `reconcile --write-back`, the adapter calls `POST /exception/resolve` for
+    the matching open ERP exception and marks the local exception row
+    `resolved`. If that call fails, the exception stays open and the adapter
+    retries it on the next reconcile run. No new exception is created.
+- **Inspect open rows.** List open and dead-letter DLQ rows with amount,
+  attempts, reason, payer and source file (no SQLite access needed):
+  ```bash
+  python adapter.py list-dlq --customer customer-a
+  ```
+  In Docker use `docker compose run --rm adapter list-dlq --customer customer-a`.
+  Recovered and closed rows are not listed. Rows with unreadable payloads are
+  still listed with `amount_usd: null`.
 - **Manual close.** After an operator reviews a leftover or unmatched row
   (write-off, refund, credit note), close it:
   ```bash
@@ -237,7 +255,7 @@ overrides variables that are already set.
   `python adapter.py reconcile --customer customer-a --write-back`.
   With the mock ERP, add the invoice to the JSON store (`MOCK_NETSUITE_DATA`)
   or restart with an updated seed.
-- Inspect:
+  - Raw SQL inspection (optional):
   ```bash
   sqlite3 /state/adapter.sqlite "SELECT payment_id, status, attempts, resolution, reason FROM unmatched_payments;"
   ```
@@ -256,11 +274,16 @@ overrides variables that are already set.
 .venv/bin/python -m pytest evals -q
 ```
 
-21 tests: config validation, schema validation, XLSX + CSV parsing, duplicate
+45 tests: config validation, schema validation, XLSX + CSV parsing, duplicate
 detection, all three match strategies, multi-invoice allocation and leftover
 routing and retry/close, legacy DB migration, tolerance per customer, DLQ +
-recovery, write-back + exceptions, eval gates for both customers,
-retry/backoff, SFTP known-hosts pinning, CLI end-to-end.
+recovery, `list-dlq` output and unreadable payloads, write-back + exceptions,
+ERP exception resolution on recovery and retry after failure, mock seed and
+client API, eval gates for both customers, retry/backoff, SFTP known-hosts
+pinning, CLI end-to-end, `raw_payments` output from root ingest,
+`src/adapter.py` ingest/match/reconcile on the shared database, demo sample
+fallback, matching/write-back/ERP failure paths, SFTP error retries, and
+Slack/SMTP notification failures.
 
 ## 7. Rollback
 

@@ -58,6 +58,23 @@ def _match_entry(payment: dict, result: Any, *, payment_id: Optional[str] = None
     }
 
 
+def _leftover_payment_from_row(row: Any) -> tuple[str, dict]:
+    """Parse a leftover DLQ row into the source payment id and a payment dict."""
+    payload = json.loads(row["payload"])
+    source_payment_id = str(
+        payload.get("source_payment_id") or row["payment_id"].removesuffix(":leftover")
+    )
+    return source_payment_id, {
+        "payment_id": source_payment_id,
+        "paid_at": payload.get("paid_at", ""),
+        "amount_usd": float(payload.get("amount_usd", 0.0)),
+        "payer_name": payload.get("payer_name", ""),
+        "invoice_number": payload.get("invoice_number", "") or "",
+        "payment_method": payload.get("payment_method", "") or "",
+        "notes": payload.get("notes", "") or "",
+    }
+
+
 RAW_PAYMENTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_payments (
     paid_at TEXT NOT NULL,
@@ -238,19 +255,7 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
         retry_engine = MatchingEngine(retry_cfg, engine.open_invoices())
         for row in prior_leftovers:
             try:
-                payload = json.loads(row["payload"])
-                source_payment_id = str(
-                    payload.get("source_payment_id") or row["payment_id"].removesuffix(":leftover")
-                )
-                leftover_payment = {
-                    "payment_id": source_payment_id,
-                    "paid_at": payload.get("paid_at", ""),
-                    "amount_usd": float(payload.get("amount_usd", 0.0)),
-                    "payer_name": payload.get("payer_name", ""),
-                    "invoice_number": payload.get("invoice_number", "") or "",
-                    "payment_method": payload.get("payment_method", "") or "",
-                    "notes": payload.get("notes", "") or "",
-                }
+                source_payment_id, leftover_payment = _leftover_payment_from_row(row)
             except (ValueError, TypeError, AttributeError) as exc:
                 logger.error("cannot read leftover DLQ payload", extra={"event": "match.leftover_retry_error", "customer_id": cfg.customer_id, "leftover_payment_id": row["payment_id"], "error": str(exc)})
                 continue

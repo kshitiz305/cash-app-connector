@@ -90,7 +90,10 @@ CREATE TABLE IF NOT EXISTS exceptions (
     payment_id TEXT NOT NULL,
     payload TEXT NOT NULL,
     routed_to TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_at TEXT,
+    resolution TEXT
 );
 
 CREATE TABLE IF NOT EXISTS write_backs (
@@ -121,6 +124,7 @@ class Storage:
             self._conn.executescript(SCHEMA)
             self._migrate_single_invoice_tables()
             self._ensure_dlq_columns()
+            self._ensure_exception_columns()
             self._conn.commit()
 
     def _migrate_single_invoice_tables(self) -> None:
@@ -152,6 +156,22 @@ class Storage:
         }
         if "resolution" not in columns:
             self._conn.execute("ALTER TABLE unmatched_payments ADD COLUMN resolution TEXT")
+            self._conn.commit()
+
+    def _ensure_exception_columns(self) -> None:
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(exceptions)").fetchall()
+        }
+        changed = False
+        if "status" not in columns:
+            self._conn.execute("ALTER TABLE exceptions ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
+            changed = True
+        for column in ("resolved_at", "resolution"):
+            if column not in columns:
+                self._conn.execute(f"ALTER TABLE exceptions ADD COLUMN {column} TEXT")
+                changed = True
+        if changed:
             self._conn.commit()
 
     def close(self) -> None:
@@ -384,6 +404,17 @@ class Storage:
                 (customer_id,),
             ).fetchall()
 
+    def dlq_by_status(self, customer_id: str, statuses: tuple[str, ...] = ("open", "dead_letter")) -> list[sqlite3.Row]:
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT * FROM unmatched_payments WHERE customer_id=? AND status IN ({placeholders}) "
+                "ORDER BY created_at, payment_id",
+                (customer_id, *statuses),
+            ).fetchall()
+
     # ------------------------------------------------------------ matches
     def matched_pending_writeback(self, customer_id: str) -> list[sqlite3.Row]:
         with self._lock:
@@ -418,6 +449,44 @@ class Storage:
             )
             self._conn.commit()
 
+    def open_exceptions(self, customer_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM exceptions WHERE customer_id=? AND status='open' ORDER BY created_at, exception_id",
+                (customer_id,),
+            ).fetchall()
+
+    def open_exceptions_for_payment(self, customer_id: str, payment_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM exceptions WHERE customer_id=? AND status='open' AND payment_id IN (?, ?) ORDER BY created_at, exception_id",
+                (customer_id, payment_id, f"{payment_id}:leftover"),
+            ).fetchall()
+
+    def mark_exception_resolved(self, exception_id: str, resolution: str, resolved_at: Optional[str] = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE exceptions SET status='resolved', resolution=?, resolved_at=? WHERE exception_id=?",
+                (resolution, resolved_at or utcnow(), exception_id),
+            )
+            self._conn.commit()
+
+    def payment_has_writeback(self, customer_id: str, payment_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM write_backs WHERE customer_id=? AND payment_id=? LIMIT 1",
+                (customer_id, payment_id),
+            ).fetchone()
+            return row is not None
+
+    def dlq_status(self, customer_id: str, payment_id: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM unmatched_payments WHERE customer_id=? AND payment_id=?",
+                (customer_id, payment_id),
+            ).fetchone()
+            return str(row["status"]) if row is not None else None
+
     # ------------------------------------------------------------ counts
     def counts(self, customer_id: str) -> dict:
         with self._lock:
@@ -435,5 +504,7 @@ class Storage:
                 "dlq_recovered": one("SELECT COUNT(*) FROM unmatched_payments WHERE customer_id=? AND status='recovered'"),
                 "dlq_closed": one("SELECT COUNT(*) FROM unmatched_payments WHERE customer_id=? AND status='closed'"),
                 "exceptions_total": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=?"),
+                "exceptions_open": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=? AND status='open'"),
+                "exceptions_resolved": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=? AND status='resolved'"),
                 "write_backs_total": one("SELECT COUNT(*) FROM write_backs WHERE customer_id=?"),
             }

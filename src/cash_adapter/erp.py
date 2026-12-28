@@ -7,10 +7,13 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from mock_netsuite.netsuite_client import MockNetSuiteClient as SeededMockNetSuiteClient
+
 from .matching import OpenInvoice
 from .retry import TransientError, with_retry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SEED = REPO_ROOT / "src" / "mock_netsuite" / "data.json"
 
 
 class ERPError(Exception):
@@ -18,14 +21,12 @@ class ERPError(Exception):
 
 
 class MockNetSuiteClient:
-    """Simulated NetSuite API backed by a local JSON store."""
+    """Simulated NetSuite API backed by the shared seeded JSON client."""
 
     name = "netsuite-mock"
 
     def __init__(self, data_path: str | Path, seed_path: Optional[str | Path] = None):
-        from mock_netsuite.backend import MockBackend
-
-        self.backend = MockBackend(data_path, seed_path)
+        self.backend = SeededMockNetSuiteClient(data_path, seed_path or DEFAULT_SEED)
 
     def get_open_invoices(self, customer_id: str) -> list[OpenInvoice]:
         return [
@@ -44,6 +45,9 @@ class MockNetSuiteClient:
 
     def create_exception(self, customer_id: str, payload: dict) -> dict:
         return self.backend.create_exception(customer_id, payload)
+
+    def resolve_exception(self, customer_id: str, exception_id: str, resolution: Optional[str] = None) -> dict:
+        return self.backend.resolve_exception(customer_id, exception_id, resolution)
 
 
 class NetSuiteHttpClient:
@@ -170,6 +174,13 @@ class NetSuiteHttpClient:
     def create_exception(self, customer_id: str, payload: dict) -> dict:
         return self._request("POST", "/exception", json_body={"customer_id": customer_id, "payload": payload})
 
+    def resolve_exception(self, customer_id: str, exception_id: str, resolution: Optional[str] = None) -> dict:
+        return self._request(
+            "POST",
+            "/exception/resolve",
+            json_body={"customer_id": customer_id, "exception_id": exception_id, "resolution": resolution or ""},
+        )
+
 
 def build_erp_client(cfg: Any, env: Mapping[str, str], logger: Optional[logging.Logger] = None) -> Any:
     """Pick the HTTP NetSuite client when credentials exist, else the local mock."""
@@ -197,6 +208,6 @@ def build_erp_client(cfg: Any, env: Mapping[str, str], logger: Optional[logging.
             logger=logger,
         )
     data_path = env.get("MOCK_NETSUITE_DATA", "data/mock_netsuite.json")
-    seed_path = env.get("MOCK_NETSUITE_SEED", str(REPO_ROOT / "mock_netsuite" / "invoices.json"))
+    seed_path = env.get("MOCK_NETSUITE_SEED", str(DEFAULT_SEED))
     logger.info("using simulated NetSuite client", extra={"event": "erp.client", "client": "netsuite-mock", "customer_id": cfg.customer_id, "erp_type": cfg.erp_type})
     return MockNetSuiteClient(data_path, seed_path)

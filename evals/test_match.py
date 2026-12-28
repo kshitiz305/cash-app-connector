@@ -28,7 +28,7 @@ from cash_adapter.storage import Storage  # noqa: E402
 
 LOGGER = get_logger("tests")
 CONFIG_DIR = ROOT / "config"
-SEED = ROOT / "mock_netsuite" / "invoices.json"
+SEED = ROOT / "src" / "mock_netsuite" / "data.json"
 
 
 def cfg_for(name: str):

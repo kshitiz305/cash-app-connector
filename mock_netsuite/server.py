@@ -7,6 +7,7 @@ Endpoints:
   GET  /invoice?customer=<id>          (open invoices)
   POST /invoice/payment-applied        (mark invoice payment_applied)
   POST /exception                      (create exception record)
+  POST /exception/resolve              (close an exception record)
   GET  /exceptions?customer=<id>
   GET  /applications?customer=<id>
 """
@@ -22,12 +23,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
-if str(HERE.parent) not in sys.path:
-    sys.path.insert(0, str(HERE.parent))
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+ROOT = HERE.parent
+SRC = ROOT / "src"
+for entry in (str(SRC), str(ROOT)):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
 
-from backend import MockBackend, MockNotFound  # noqa: E402
+from mock_netsuite.netsuite_client import MockNetSuiteClient, MockNetSuiteError  # noqa: E402
 
 logger = logging.getLogger("cash_adapter.mock_netsuite")
 
@@ -43,7 +45,7 @@ def _send(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
 
 class MockNetSuiteHandler(BaseHTTPRequestHandler):
     server_version = "MockNetSuite/1.0"
-    backend: MockBackend = None  # type: ignore[assignment]
+    backend: MockNetSuiteClient = None  # type: ignore[assignment]
 
     def log_message(self, fmt: str, *args: object) -> None:  # noqa: D401
         logger.info(fmt % args)
@@ -96,7 +98,7 @@ class MockNetSuiteHandler(BaseHTTPRequestHandler):
                 application = self.backend.apply_payment(
                     body["customer_id"], body["payment_id"], body["invoice_number"], body["amount"], body.get("paid_at")
                 )
-            except MockNotFound as exc:
+            except MockNetSuiteError as exc:
                 _send(self, 404, {"error": str(exc)})
                 return
             _send(self, 200, application)
@@ -109,6 +111,21 @@ class MockNetSuiteHandler(BaseHTTPRequestHandler):
                 return
             _send(self, 200, self.backend.create_exception(body["customer_id"], body["payload"]))
             return
+        if parsed.path == "/exception/resolve":
+            required = ("customer_id", "exception_id")
+            missing = [k for k in required if k not in body]
+            if missing:
+                _send(self, 400, {"error": f"missing fields: {', '.join(missing)}"})
+                return
+            try:
+                record = self.backend.resolve_exception(
+                    body["customer_id"], body["exception_id"], body.get("resolution")
+                )
+            except MockNetSuiteError as exc:
+                _send(self, 404, {"error": str(exc)})
+                return
+            _send(self, 200, record)
+            return
         _send(self, 404, {"error": "not found"})
 
 
@@ -116,8 +133,8 @@ def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
     port = int(os.environ.get("MOCK_NETSUITE_PORT", "8100"))
     data_path = os.environ.get("MOCK_NETSUITE_DATA", "data/mock_netsuite_server.json")
-    seed_path = os.environ.get("MOCK_NETSUITE_SEED", str(HERE / "invoices.json"))
-    MockNetSuiteHandler.backend = MockBackend(data_path, seed_path)
+    seed_path = os.environ.get("MOCK_NETSUITE_SEED", str(SRC / "mock_netsuite" / "data.json"))
+    MockNetSuiteHandler.backend = MockNetSuiteClient(data_path, seed_path)
     server = ThreadingHTTPServer(("0.0.0.0", port), MockNetSuiteHandler)
     logger.info("mock NetSuite API listening on :%s (data=%s)", port, data_path)
     try:

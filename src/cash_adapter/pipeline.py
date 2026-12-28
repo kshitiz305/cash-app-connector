@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -57,8 +58,48 @@ def _match_entry(payment: dict, result: Any, *, payment_id: Optional[str] = None
     }
 
 
-def ingest_files(cfg: Any, store: Storage, files: list[RawFile], logger: logging.Logger) -> dict:
+RAW_PAYMENTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS raw_payments (
+    paid_at TEXT NOT NULL,
+    amount_usd REAL NOT NULL,
+    payer_name TEXT NOT NULL,
+    invoice_number TEXT,
+    notes TEXT,
+    payment_method TEXT,
+    raw_file TEXT NOT NULL,
+    raw_line_number INTEGER NOT NULL,
+    PRIMARY KEY (raw_file, raw_line_number)
+)
+"""
+
+
+def _write_raw_payments(path: os.PathLike | str, rows: list[tuple]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target)
+    try:
+        conn.execute(RAW_PAYMENTS_SCHEMA)
+        conn.executemany(
+            """INSERT OR REPLACE INTO raw_payments
+                   (paid_at, amount_usd, payer_name, invoice_number, notes, payment_method, raw_file, raw_line_number)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def ingest_files(
+    cfg: Any,
+    store: Storage,
+    files: list[RawFile],
+    logger: logging.Logger,
+    *,
+    raw_db_path: Optional[os.PathLike | str] = None,
+) -> dict:
     summary: dict[str, Any] = {"files": [], "rows": 0, "ingested": 0, "duplicates": 0, "rejected": 0, "skipped_files": []}
+    raw_rows: list[tuple] = []
     for raw in files:
         sha = hashlib.sha256(raw.data).hexdigest()
         if store.file_already_processed(cfg.customer_id, raw.name, sha):
@@ -81,6 +122,10 @@ def ingest_files(cfg: Any, store: Storage, files: list[RawFile], logger: logging
                 logger.warning("payment row rejected by schema validation", extra={"event": "ingest.reject", "customer_id": cfg.customer_id, "file": raw.name, "row": row_number, "errors": errors})
                 continue
             record["payment_id"] = make_payment_id(cfg.customer_id, record)
+            raw_rows.append((
+                record["paid_at"], float(record["amount_usd"]), record["payer_name"],
+                record["invoice_number"], record["notes"], record["payment_method"], raw.name, row_number,
+            ))
             outcome = store.insert_payment(cfg.customer_id, record, raw.name)
             if outcome == "duplicate":
                 file_summary["duplicates"] += 1
@@ -92,6 +137,8 @@ def ingest_files(cfg: Any, store: Storage, files: list[RawFile], logger: logging
         summary["files"].append(file_summary)
         for key in ("rows", "ingested", "duplicates", "rejected"):
             summary[key] += file_summary[key]
+    if raw_db_path is not None:
+        _write_raw_payments(raw_db_path, raw_rows)
     logger.info("ingest finished", extra={"event": "ingest.summary", "customer_id": cfg.customer_id, "files": len(files), "rows": summary["rows"], "ingested": summary["ingested"], "duplicates": summary["duplicates"], "rejected": summary["rejected"]})
     return summary
 
@@ -324,6 +371,46 @@ def route_unmatched(cfg: Any, store: Storage, erp: Any, env: Mapping[str, str], 
     return {"exceptions_created": len(created_items), "channels": channels}
 
 
+def resolve_recovered_exceptions(
+    cfg: Any,
+    store: Storage,
+    erp: Any,
+    logger: logging.Logger,
+    *,
+    payment_id: Optional[str] = None,
+) -> dict:
+    """Close open ERP exception records once the recovered payment is written back."""
+    rows = (
+        store.open_exceptions_for_payment(cfg.customer_id, payment_id)
+        if payment_id is not None
+        else store.open_exceptions(cfg.customer_id)
+    )
+    resolved = 0
+    errors: list[dict] = []
+    for row in rows:
+        exception_id = str(row["exception_id"])
+        exception_payment_id = str(row["payment_id"])
+        source_payment_id = exception_payment_id.removesuffix(":leftover")
+        # Resolve only after the DLQ row recovered and the applied payment was written back.
+        if store.dlq_status(cfg.customer_id, exception_payment_id) != "recovered":
+            continue
+        if not store.payment_has_writeback(cfg.customer_id, source_payment_id):
+            continue
+        resolution = f"resolved: payment {source_payment_id} matched and applied"
+        routes = {part.strip() for part in str(row["routed_to"] or "").split(",") if part.strip()}
+        if "stuut_dispute" in routes and not exception_id.startswith("LOCAL-"):
+            try:
+                erp.resolve_exception(cfg.customer_id, exception_id, resolution)
+            except Exception as exc:  # noqa: BLE001 - retry on the next reconcile run
+                errors.append({"exception_id": exception_id, "payment_id": exception_payment_id, "error": str(exc)})
+                logger.error("could not resolve ERP exception", extra={"event": "exception.resolve_error", "customer_id": cfg.customer_id, "exception_id": exception_id, "payment_id": exception_payment_id, "error": str(exc)})
+                continue
+        store.mark_exception_resolved(exception_id, resolution)
+        resolved += 1
+        logger.info("exception resolved", extra={"event": "exception.resolved", "customer_id": cfg.customer_id, "exception_id": exception_id, "payment_id": exception_payment_id})
+    return {"exceptions_resolved": resolved, "exception_errors": errors}
+
+
 # ------------------------------------------------------------------ reconcile
 def reconcile(
     cfg: Any,
@@ -346,11 +433,20 @@ def reconcile(
     ingest_summary = ingest_files(cfg, store, files, logger)
     match_summary = match_payments(cfg, store, erp, logger)
 
-    write_back_summary: dict[str, Any] = {"enabled": write_back, "invoices_updated": 0, "errors": []}
+    write_back_summary: dict[str, Any] = {
+        "enabled": write_back,
+        "invoices_updated": 0,
+        "errors": [],
+        "exceptions_resolved": 0,
+        "exception_errors": [],
+    }
     routing_summary: dict[str, Any] = {"exceptions_created": 0, "channels": []}
     if write_back:
         write_back_summary.update(write_back_matched(cfg, store, erp, logger))
         routing_summary = route_unmatched(cfg, store, erp, env, match_summary, logger)
+        resolution_summary = resolve_recovered_exceptions(cfg, store, erp, logger)
+        write_back_summary["exceptions_resolved"] = resolution_summary["exceptions_resolved"]
+        write_back_summary["exception_errors"] = resolution_summary["exception_errors"]
 
     report = {
         "report_type": "reconciliation",
@@ -478,7 +574,7 @@ def eval_run(
 
     # Gate 3: match accuracy against the manually matched labels.
     with tempfile.TemporaryDirectory() as tmp:
-        client = MockNetSuiteClient(Path(tmp) / "mock_netsuite.json", REPO_ROOT / "mock_netsuite" / "invoices.json")
+        client = MockNetSuiteClient(Path(tmp) / "mock_netsuite.json", REPO_ROOT / "src" / "mock_netsuite" / "data.json")
         engine = MatchingEngine(cfg, client.get_open_invoices(cfg.customer_id))
         tp = fp = fn = tn = labelled = 0
         cases: list[dict] = []

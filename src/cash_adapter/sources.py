@@ -12,6 +12,9 @@ from typing import Any, Mapping
 from .config import ConfigError
 from .retry import TransientError, with_retry
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEMO_SAMPLE_FILE = REPO_ROOT / "data" / "sample_payment.csv"
+
 
 @dataclass
 class RawFile:
@@ -22,12 +25,16 @@ class RawFile:
 def _fetch_local(cfg: Any, env: Mapping[str, str]) -> list[RawFile]:
     root = Path(env.get("SFTP_LOCAL_DIR", "data"))
     directory = root / cfg.sftp_directory.lstrip("/")
-    if not directory.is_dir():
-        return []
     files: list[RawFile] = []
-    for path in sorted(directory.iterdir()):
-        if path.is_file() and fnmatch.fnmatch(path.name, cfg.file_pattern):
-            files.append(RawFile(path.name, path.read_bytes()))
+    if directory.is_dir():
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and fnmatch.fnmatch(path.name, cfg.file_pattern):
+                files.append(RawFile(path.name, path.read_bytes()))
+    if files:
+        return files
+    # Demo fallback: local mode without a payment drop file uses the tracked sample.
+    if DEMO_SAMPLE_FILE.is_file():
+        return [RawFile(DEMO_SAMPLE_FILE.name, DEMO_SAMPLE_FILE.read_bytes())]
     return files
 
 

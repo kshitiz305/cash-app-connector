@@ -7,6 +7,7 @@ Commands:
   python adapter.py reconcile       --customer customer-a --write-back
   python adapter.py eval            --customer customer-a
   python adapter.py config-validate --customer customer-a
+  python adapter.py list-dlq        --customer customer-a
   python adapter.py close-dlq       --customer customer-a --payment-id <id> --note "..."
   python adapter.py daemon          --customer customer-a
 """
@@ -66,13 +67,15 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--customer", required=True, help="config file stem (customer-a) or customer_id (bishop-lifting)")
         p.add_argument("--config-dir", default=os.environ.get("CONFIG_DIR", str(ROOT / "config")), help="directory with per-customer YAML files")
 
-    for name in ("ingest", "match", "reconcile", "eval", "config-validate", "daemon", "close-dlq"):
+    for name in ("ingest", "match", "reconcile", "eval", "config-validate", "daemon", "list-dlq", "close-dlq"):
         p = sub.add_parser(name)
         add_common(p)
         if name == "reconcile":
             p.add_argument("--write-back", action="store_true", help="push matched payments and exceptions to the ERP")
         if name == "daemon":
-            p.add_argument("--no-run-now", action="store_true", help="wait for the first scheduled run instead of running at start")
+            run_group = p.add_mutually_exclusive_group()
+            run_group.add_argument("--run-now", dest="run_now", action="store_true", default=True, help="run reconciliation at start (default)")
+            run_group.add_argument("--no-run-now", dest="run_now", action="store_false", help="wait for the first scheduled run instead of running at start")
             p.add_argument("--no-write-back", action="store_true", help="run reconciliation without ERP write-back")
         if name == "close-dlq":
             p.add_argument("--payment-id", action="append", required=True, help="DLQ payment_id to close after review; repeat the flag for several rows")
@@ -114,10 +117,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "ingest":
-            store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
+            db_path = Path(env.get("DB_PATH", "data/adapter.sqlite"))
+            raw_db_path = db_path.parent / f"{config_name}.db"
+            store = Storage(db_path)
             files = fetch_files(cfg, env)
-            summary = ingest_files(cfg, store, files, logger)
-            print(json.dumps({"command": "ingest", **_customer(cfg, config_name), "summary": summary}))
+            summary = ingest_files(cfg, store, files, logger, raw_db_path=raw_db_path)
+            print(json.dumps({"command": "ingest", **_customer(cfg, config_name), "raw_payments_db": str(raw_db_path), "summary": summary}))
             return 0
 
         if args.command == "match":
@@ -138,6 +143,35 @@ def main(argv: list[str] | None = None) -> int:
                 "dlq": report["dlq"],
                 "totals": report["totals"],
             }))
+            return 0
+
+        if args.command == "list-dlq":
+            store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
+            rows: list[dict] = []
+            for row in store.dlq_by_status(cfg.customer_id):
+                try:
+                    payload = json.loads(row["payload"])
+                except (ValueError, TypeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                amount = payload.get("amount_usd")
+                rows.append({
+                    "payment_id": row["payment_id"],
+                    "status": row["status"],
+                    "attempts": row["attempts"],
+                    "amount_usd": float(amount) if isinstance(amount, (int, float)) else None,
+                    "payer_name": payload.get("payer_name"),
+                    "paid_at": payload.get("paid_at"),
+                    "invoice_number": payload.get("invoice_number"),
+                    "kind": payload.get("kind"),
+                    "action": payload.get("action"),
+                    "source_payment_id": payload.get("source_payment_id"),
+                    "source_file": row["source_file"],
+                    "reason": row["reason"],
+                    "resolution": row["resolution"],
+                })
+            print(json.dumps({"command": "list-dlq", **_customer(cfg, config_name), "count": len(rows), "rows": rows}))
             return 0
 
         if args.command == "close-dlq":
@@ -163,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.customer_id,
                 args.config_dir,
                 write_back=not args.no_write_back,
-                run_now=not args.no_run_now,
+                run_now=args.run_now,
                 logger=logger,
             )
             return 0

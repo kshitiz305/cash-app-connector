@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -36,6 +37,7 @@ class MockNetSuiteClient:
     ):
         self.state_path = Path(state_path or os.environ.get("MOCK_NETSUITE_DATA") or DEFAULT_STATE_PATH)
         self.seed_path = Path(seed_path or os.environ.get("MOCK_NETSUITE_SEED") or DEFAULT_SEED_PATH)
+        self._lock = threading.RLock()
         self._data = self._load()
 
     # ------------------------------------------------------------- storage
@@ -102,62 +104,77 @@ class MockNetSuiteClient:
         invoice_number: str,
         amount: float,
         paid_at: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> dict:
-        """Apply a payment to one invoice. The same payment is applied only once per invoice."""
-        for existing in self._data["applications"]:
-            if (
-                existing.get("payment_id") == payment_id
-                and str(existing.get("invoice_number", "")).upper() == str(invoice_number).upper()
-            ):
-                return dict(existing)
-        invoice = None
-        for candidate in self._data["invoices"].get(customer_id, []):
-            if str(candidate.get("invoice_number", "")).upper() == str(invoice_number).upper():
-                invoice = candidate
-                break
-        if invoice is None:
-            raise MockNetSuiteError(f"invoice {invoice_number!r} not found for customer {customer_id!r}")
-        amount = round(float(amount), 2)
-        invoice["balance_due"] = round(max(0.0, float(invoice["balance_due"]) - amount), 2)
-        invoice["status"] = "payment_applied" if invoice["balance_due"] <= 0.005 else "partially_paid"
-        application = {
-            "application_id": f"APP-{len(self._data['applications']) + 1:05d}",
-            "payment_id": payment_id,
-            "customer_id": customer_id,
-            "invoice_id": invoice["invoice_id"],
-            "invoice_number": invoice["invoice_number"],
-            "amount_applied": amount,
-            "paid_at": paid_at,
-            "invoice_status": invoice["status"],
-            "balance_due": invoice["balance_due"],
-            "applied_at": _utcnow(),
-        }
-        self._data["applications"].append(application)
-        self._save()
-        return dict(application)
+        """Apply a payment to one invoice. A retry with the same key or the
+        same payment/invoice pair returns the original application."""
+        with self._lock:
+            invoice_upper = str(invoice_number).upper()
+            for existing in self._data["applications"]:
+                same_pair = (
+                    existing.get("customer_id") == customer_id
+                    and existing.get("payment_id") == payment_id
+                    and str(existing.get("invoice_number", "")).upper() == invoice_upper
+                )
+                same_key = (
+                    idempotency_key is not None
+                    and existing.get("customer_id") == customer_id
+                    and existing.get("idempotency_key") == idempotency_key
+                )
+                if same_pair or same_key:
+                    return dict(existing)
+            invoice = None
+            for candidate in self._data["invoices"].get(customer_id, []):
+                if str(candidate.get("invoice_number", "")).upper() == invoice_upper:
+                    invoice = candidate
+                    break
+            if invoice is None:
+                raise MockNetSuiteError(f"invoice {invoice_number!r} not found for customer {customer_id!r}")
+            amount = round(float(amount), 2)
+            invoice["balance_due"] = round(max(0.0, float(invoice["balance_due"]) - amount), 2)
+            invoice["status"] = "payment_applied" if invoice["balance_due"] <= 0.005 else "partially_paid"
+            application = {
+                "application_id": f"APP-{len(self._data['applications']) + 1:05d}",
+                "payment_id": payment_id,
+                "customer_id": customer_id,
+                "invoice_id": invoice["invoice_id"],
+                "invoice_number": invoice["invoice_number"],
+                "amount_applied": amount,
+                "paid_at": paid_at,
+                "invoice_status": invoice["status"],
+                "balance_due": invoice["balance_due"],
+                "applied_at": _utcnow(),
+            }
+            if idempotency_key is not None:
+                application["idempotency_key"] = idempotency_key
+            self._data["applications"].append(application)
+            self._save()
+            return dict(application)
 
     def create_exception(self, customer_id: str, payload: dict) -> dict:
-        record = {
-            "exception_id": f"EXC-{len(self._data['exceptions']) + 1:05d}",
-            "customer_id": customer_id,
-            "type": "unmatched_payment",
-            "status": "open",
-            "payload": payload,
-            "created_at": _utcnow(),
-        }
-        self._data["exceptions"].append(record)
-        self._save()
-        return dict(record)
+        with self._lock:
+            record = {
+                "exception_id": f"EXC-{len(self._data['exceptions']) + 1:05d}",
+                "customer_id": customer_id,
+                "type": "unmatched_payment",
+                "status": "open",
+                "payload": payload,
+                "created_at": _utcnow(),
+            }
+            self._data["exceptions"].append(record)
+            self._save()
+            return dict(record)
 
     def resolve_exception(self, customer_id: str, exception_id: str, resolution: Optional[str] = None) -> dict:
         """Close an open exception record. Resolving an already resolved record is a no-op."""
-        for record in self._data["exceptions"]:
-            if record.get("exception_id") != exception_id or record.get("customer_id") != customer_id:
-                continue
-            if record.get("status") != "resolved":
-                record["status"] = "resolved"
-                record["resolution"] = resolution or "resolved by adapter"
-                record["resolved_at"] = _utcnow()
-                self._save()
-            return dict(record)
-        raise MockNetSuiteError(f"exception {exception_id!r} not found for customer {customer_id!r}")
+        with self._lock:
+            for record in self._data["exceptions"]:
+                if record.get("exception_id") != exception_id or record.get("customer_id") != customer_id:
+                    continue
+                if record.get("status") != "resolved":
+                    record["status"] = "resolved"
+                    record["resolution"] = resolution or "resolved by adapter"
+                    record["resolved_at"] = _utcnow()
+                    self._save()
+                return dict(record)
+            raise MockNetSuiteError(f"exception {exception_id!r} not found for customer {customer_id!r}")

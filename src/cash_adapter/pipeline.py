@@ -286,26 +286,35 @@ def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logge
     updated = 0
     errors: list[dict] = []
     for match in rows:
+        payment_id = match["payment_id"]
+        invoice_number = match["invoice_number"]
+        # Claim the match first so a parallel run cannot send the same application,
+        # and so a retry cannot apply it twice if an earlier run already recorded it.
+        if not store.claim_writeback(payment_id, cfg.customer_id, invoice_number):
+            continue
         try:
             response = erp.apply_payment(
                 cfg.customer_id,
-                match["payment_id"],
-                match["invoice_number"],
+                payment_id,
+                invoice_number,
                 float(match["amount_applied"]),
                 match["paid_at"],
             )
             store.record_writeback(
-                match["payment_id"],
+                payment_id,
                 cfg.customer_id,
-                match["invoice_number"],
+                invoice_number,
                 str(response.get("invoice_status", "payment_applied")),
                 str(response.get("application_id") or response.get("payment_id") or ""),
             )
             updated += 1
-            logger.info("invoice marked payment_applied", extra={"event": "writeback.applied", "customer_id": cfg.customer_id, "payment_id": match["payment_id"], "invoice_number": match["invoice_number"], "invoice_status": response.get("invoice_status")})
+            logger.info("invoice marked payment_applied", extra={"event": "writeback.applied", "customer_id": cfg.customer_id, "payment_id": payment_id, "invoice_number": invoice_number, "invoice_status": response.get("invoice_status")})
         except Exception as exc:  # noqa: BLE001
-            errors.append({"payment_id": match["payment_id"], "invoice_number": match["invoice_number"], "error": str(exc)})
-            logger.error("write-back failed", extra={"event": "writeback.error", "customer_id": cfg.customer_id, "payment_id": match["payment_id"], "invoice_number": match["invoice_number"], "error": str(exc)})
+            # Release the claim so the next run retries. The retry reuses the same
+            # ERP idempotency key, so a response lost after apply cannot double-apply.
+            store.release_writeback(payment_id, cfg.customer_id, invoice_number)
+            errors.append({"payment_id": payment_id, "invoice_number": invoice_number, "error": str(exc)})
+            logger.error("write-back failed", extra={"event": "writeback.error", "customer_id": cfg.customer_id, "payment_id": payment_id, "invoice_number": invoice_number, "error": str(exc)})
     return {"invoices_updated": updated, "errors": errors}
 
 

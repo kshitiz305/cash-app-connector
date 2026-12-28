@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from .matching import Allocation
+
+# A pending write-back claim older than this is treated as abandoned and can be retried.
+WRITEBACK_CLAIM_TTL_SECONDS = 600
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS processed_files (
@@ -103,6 +106,8 @@ CREATE TABLE IF NOT EXISTS write_backs (
     invoice_status TEXT NOT NULL,
     erp_ref TEXT,
     written_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'applied',
+    claimed_at TEXT,
     PRIMARY KEY (payment_id, invoice_number)
 );
 """
@@ -110,6 +115,11 @@ CREATE TABLE IF NOT EXISTS write_backs (
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _claim_cutoff() -> str:
+    moment = datetime.now(timezone.utc) - timedelta(seconds=WRITEBACK_CLAIM_TTL_SECONDS)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class Storage:
@@ -125,6 +135,7 @@ class Storage:
             self._migrate_single_invoice_tables()
             self._ensure_dlq_columns()
             self._ensure_exception_columns()
+            self._ensure_writeback_columns()
             self._conn.commit()
 
     def _migrate_single_invoice_tables(self) -> None:
@@ -171,6 +182,21 @@ class Storage:
             if column not in columns:
                 self._conn.execute(f"ALTER TABLE exceptions ADD COLUMN {column} TEXT")
                 changed = True
+        if changed:
+            self._conn.commit()
+
+    def _ensure_writeback_columns(self) -> None:
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(write_backs)").fetchall()
+        }
+        changed = False
+        if "status" not in columns:
+            self._conn.execute("ALTER TABLE write_backs ADD COLUMN status TEXT NOT NULL DEFAULT 'applied'")
+            changed = True
+        if "claimed_at" not in columns:
+            self._conn.execute("ALTER TABLE write_backs ADD COLUMN claimed_at TEXT")
+            changed = True
         if changed:
             self._conn.commit()
 
@@ -441,20 +467,72 @@ class Storage:
 
     # ------------------------------------------------------------ matches
     def matched_pending_writeback(self, customer_id: str) -> list[sqlite3.Row]:
+        """Matches with no applied write-back and no live pending claim."""
         with self._lock:
             return self._conn.execute(
                 """SELECT m.*, p.paid_at FROM matches m
                    JOIN payments p ON p.payment_id = m.payment_id
                    LEFT JOIN write_backs w ON w.payment_id = m.payment_id AND w.invoice_number = m.invoice_number
-                   WHERE m.customer_id=? AND w.payment_id IS NULL
+                   WHERE m.customer_id=?
+                     AND (w.payment_id IS NULL OR (w.status='pending' AND (w.claimed_at IS NULL OR w.claimed_at < ?)))
                    ORDER BY m.matched_at, m.payment_id, m.invoice_number""",
-                (customer_id,),
+                (customer_id, _claim_cutoff()),
             ).fetchall()
+
+    def claim_writeback(self, payment_id: str, customer_id: str, invoice_number: str) -> bool:
+        """Atomically reserve one match for write-back.
+
+        Returns False when the match is already applied or another run holds a
+        fresh claim, so two workers cannot send the same application at once.
+        A failed attempt releases the claim; an abandoned claim expires after
+        WRITEBACK_CLAIM_TTL_SECONDS.
+        """
+        now = utcnow()
+        cutoff = _claim_cutoff()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT status, claimed_at FROM write_backs WHERE payment_id=? AND customer_id=? AND invoice_number=?",
+                    (payment_id, customer_id, invoice_number),
+                ).fetchone()
+                if row is not None:
+                    if row["status"] == "applied":
+                        self._conn.execute("COMMIT")
+                        return False
+                    if row["claimed_at"] is not None and row["claimed_at"] >= cutoff:
+                        self._conn.execute("COMMIT")
+                        return False
+                self._conn.execute(
+                    """INSERT INTO write_backs (payment_id, customer_id, invoice_number, invoice_status, erp_ref, written_at, status, claimed_at)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(payment_id, invoice_number) DO UPDATE SET
+                           status='pending', claimed_at=excluded.claimed_at, invoice_status='pending', erp_ref=NULL""",
+                    (payment_id, customer_id, invoice_number, "pending", None, now, "pending", now),
+                )
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def release_writeback(self, payment_id: str, customer_id: str, invoice_number: str) -> None:
+        """Drop a pending claim after a failed attempt so the next run can retry."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM write_backs WHERE payment_id=? AND customer_id=? AND invoice_number=? AND status='pending'",
+                (payment_id, customer_id, invoice_number),
+            )
+            self._conn.commit()
 
     def record_writeback(self, payment_id: str, customer_id: str, invoice_number: str, invoice_status: str, erp_ref: str) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO write_backs (payment_id, customer_id, invoice_number, invoice_status, erp_ref, written_at) VALUES (?,?,?,?,?,?)",
+                """INSERT INTO write_backs (payment_id, customer_id, invoice_number, invoice_status, erp_ref, written_at, status, claimed_at)
+                   VALUES (?,?,?,?,?,?, 'applied', NULL)
+                   ON CONFLICT(payment_id, invoice_number) DO UPDATE SET
+                       invoice_status=excluded.invoice_status, erp_ref=excluded.erp_ref,
+                       written_at=excluded.written_at, status='applied', claimed_at=NULL""",
                 (payment_id, customer_id, invoice_number, invoice_status, erp_ref, utcnow()),
             )
             self._conn.commit()
@@ -498,7 +576,7 @@ class Storage:
     def payment_has_writeback(self, customer_id: str, payment_id: str) -> bool:
         with self._lock:
             row = self._conn.execute(
-                "SELECT 1 FROM write_backs WHERE customer_id=? AND payment_id=? LIMIT 1",
+                "SELECT 1 FROM write_backs WHERE customer_id=? AND payment_id=? AND status='applied' LIMIT 1",
                 (customer_id, payment_id),
             ).fetchone()
             return row is not None
@@ -530,5 +608,5 @@ class Storage:
                 "exceptions_total": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=?"),
                 "exceptions_open": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=? AND status='open'"),
                 "exceptions_resolved": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=? AND status='resolved'"),
-                "write_backs_total": one("SELECT COUNT(*) FROM write_backs WHERE customer_id=?"),
+                "write_backs_total": one("SELECT COUNT(*) FROM write_backs WHERE customer_id=? AND status='applied'"),
             }

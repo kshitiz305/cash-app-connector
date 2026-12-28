@@ -63,10 +63,14 @@ Key design points:
   rows, so a payment or leftover recovers by itself when a matching invoice
   appears.   Operators can inspect open and dead-letter rows with `adapter.py list-dlq`
   (amount, attempts, reason) and close a reviewed row with `adapter.py close-dlq`.
-- **Write-back is idempotent.** Each payment-to-invoice application is sent to
-  the ERP once (tracked in `write_backs` by `payment_id` + `invoice_number`, and
-  the mock ERP also de-duplicates by that pair). When a recovered payment or
-  leftover is written back, the open ERP exception is resolved too.
+- **Write-back is idempotent.** Each payment-to-invoice application is tracked
+  in `write_backs` by `payment_id` + `invoice_number`. A short-lived claim stops
+  two runs from sending the same application at once, and every ERP call carries
+  an `Idempotency-Key` (`customer_id:payment_id:invoice_number`). A retry after a
+  lost response therefore returns the original application and does not apply
+  the payment twice. The mock ERP de-duplicates by the same pair. When a
+  recovered payment or leftover is written back, the open ERP exception is
+  resolved too.
 - **Quality gates before go-live.** `eval` checks schema validity, duplicate
   detection and precision/recall against a held-out, manually matched sample.
 

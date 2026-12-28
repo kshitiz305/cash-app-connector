@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -1048,3 +1049,115 @@ def test_storage_migrates_exceptions_table_with_resolution_columns(tmp_path):
     assert store.open_exceptions("bishop-lifting") == []
     assert store.counts("bishop-lifting")["exceptions_resolved"] == 1
     store.close()
+
+
+# ------------------------------------------------- write-back idempotency
+def test_http_apply_payment_sends_same_idempotency_key_on_retry():
+    session = _Session(
+        post_responses=[_Response(200, {"access_token": "tok", "expires_in": 3600})],
+        request_responses=[
+            _Response(500),
+            _Response(200, {"invoice_status": "payment_applied", "application_id": "APP-1"}),
+        ],
+    )
+    result = _http_client(session).apply_payment("bishop-lifting", "pay_7", "BL-1001", 12500.0)
+    assert result["application_id"] == "APP-1"
+    assert len(session.requests) == 2
+    key = "bishop-lifting:pay_7:BL-1001"
+    for method, url, body, headers in session.requests:
+        assert headers["Idempotency-Key"] == key
+        assert body["idempotency_key"] == key
+
+
+def test_mock_apply_payment_is_idempotent_for_retry_and_parallel_call(tmp_path):
+    erp = MockNetSuiteClient(tmp_path / "mock.json", SEED)
+    first = erp.apply_payment("bishop-lifting", "pay_retry", "BL-1001", 12500.0, "2026-12-18")
+    second = erp.apply_payment("bishop-lifting", "pay_retry", "BL-1001", 12500.0, "2026-12-18")
+    assert first["application_id"] == second["application_id"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(
+                lambda _: erp.apply_payment("bishop-lifting", "pay_parallel", "BL-1003", 4300.5, "2026-12-18"),
+                range(4),
+            )
+        )
+    assert len({item["application_id"] for item in results}) == 1
+
+    data = json.loads((tmp_path / "mock.json").read_text())
+    for payment_id in ("pay_retry", "pay_parallel"):
+        assert len([app for app in data["applications"] if app["payment_id"] == payment_id]) == 1
+    invoices = {inv["invoice_number"]: inv for inv in data["invoices"]["bishop-lifting"]}
+    assert invoices["BL-1001"]["balance_due"] == 0.0
+    assert invoices["BL-1003"]["balance_due"] == 0.0
+
+
+def test_writeback_claim_blocks_parallel_worker_and_releases_on_failure(tmp_path):
+    cfg = cfg_for("customer-a")
+    store = Storage(":memory:")
+    erp = FlakyERP(tmp_path / "mock.json", SEED)
+    content = (
+        "payment_date,amount,customer_name,invoice_reference,payment_method,remittance_notes\n"
+        "2026-12-18,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001\n"
+    ).encode()
+    ingest_files(cfg, store, [RawFile("payment_one.csv", content)], LOGGER)
+    assert match_payments(cfg, store, erp, LOGGER)["matched"] == 1
+    pending = store.matched_pending_writeback("bishop-lifting")
+    assert len(pending) == 1
+    payment_id = pending[0]["payment_id"]
+
+    # One worker owns the fresh claim; a second worker cannot also send it.
+    assert store.claim_writeback(payment_id, "bishop-lifting", "BL-1001") is True
+    assert store.claim_writeback(payment_id, "bishop-lifting", "BL-1001") is False
+    assert store.matched_pending_writeback("bishop-lifting") == []
+    store.release_writeback(payment_id, "bishop-lifting", "BL-1001")
+
+    # A failed ERP call releases the claim; the next run retries and applies once.
+    erp.fail_invoices = {"BL-1001"}
+    first = write_back_matched(cfg, store, erp, LOGGER)
+    assert first["invoices_updated"] == 0 and len(first["errors"]) == 1
+    assert store.matched_pending_writeback("bishop-lifting")[0]["payment_id"] == payment_id
+    assert store.counts("bishop-lifting")["write_backs_total"] == 0
+
+    erp.fail_invoices = set()
+    second = write_back_matched(cfg, store, erp, LOGGER)
+    assert second["invoices_updated"] == 1 and second["errors"] == []
+    assert store.claim_writeback(payment_id, "bishop-lifting", "BL-1001") is False
+    assert store.counts("bishop-lifting")["write_backs_total"] == 1
+
+
+def test_writeback_retry_after_lost_response_does_not_apply_twice(tmp_path):
+    class ApplyThenFailERP(FlakyERP):
+        def __init__(self, data_path, seed_path=None):
+            super().__init__(data_path, seed_path)
+            self.lose_next_response = True
+
+        def apply_payment(self, customer_id, payment_id, invoice_number, amount, paid_at=None):
+            result = super().apply_payment(customer_id, payment_id, invoice_number, amount, paid_at)
+            if self.lose_next_response:
+                self.lose_next_response = False
+                raise RuntimeError("connection reset after the ERP applied the payment")
+            return result
+
+    cfg = cfg_for("customer-a")
+    store = Storage(":memory:")
+    erp = ApplyThenFailERP(tmp_path / "mock.json", SEED)
+    content = (
+        "payment_date,amount,customer_name,invoice_reference,payment_method,remittance_notes\n"
+        "2026-12-18,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001\n"
+    ).encode()
+    ingest_files(cfg, store, [RawFile("payment_lost.csv", content)], LOGGER)
+    assert match_payments(cfg, store, erp, LOGGER)["matched"] == 1
+
+    first = write_back_matched(cfg, store, erp, LOGGER)
+    assert first["invoices_updated"] == 0 and len(first["errors"]) == 1
+    assert store.matched_pending_writeback("bishop-lifting") != []
+
+    second = write_back_matched(cfg, store, erp, LOGGER)
+    assert second["invoices_updated"] == 1 and second["errors"] == []
+    assert erp.apply_calls.count("BL-1001") == 2
+    data = json.loads((tmp_path / "mock.json").read_text())
+    assert len([app for app in data["applications"] if app["invoice_number"] == "BL-1001"]) == 1
+    invoice = next(inv for inv in data["invoices"]["bishop-lifting"] if inv["invoice_number"] == "BL-1001")
+    assert invoice["balance_due"] == 0.0
+    assert store.counts("bishop-lifting")["write_backs_total"] == 1

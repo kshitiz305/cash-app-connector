@@ -5,7 +5,7 @@ Endpoints:
   GET  /health
   POST /oauth/token                    (returns a dummy bearer token)
   GET  /invoice?customer=<id>          (open invoices)
-  POST /invoice/payment-applied        (mark invoice payment_applied)
+  POST /invoice/payment-applied        (mark invoice payment_applied; honors Idempotency-Key)
   POST /exception                      (create exception record)
   POST /exception/resolve              (close an exception record)
   GET  /exceptions?customer=<id>
@@ -96,7 +96,12 @@ class MockNetSuiteHandler(BaseHTTPRequestHandler):
                 return
             try:
                 application = self.backend.apply_payment(
-                    body["customer_id"], body["payment_id"], body["invoice_number"], body["amount"], body.get("paid_at")
+                    body["customer_id"],
+                    body["payment_id"],
+                    body["invoice_number"],
+                    body["amount"],
+                    body.get("paid_at"),
+                    idempotency_key=self.headers.get("Idempotency-Key") or body.get("idempotency_key"),
                 )
             except MockNetSuiteError as exc:
                 _send(self, 404, {"error": str(exc)})

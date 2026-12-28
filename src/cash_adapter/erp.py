@@ -20,6 +20,11 @@ class ERPError(Exception):
     """Non-retryable ERP error (4xx other than 429, bad payload, etc.)."""
 
 
+def writeback_idempotency_key(customer_id: str, payment_id: str, invoice_number: str) -> str:
+    """Stable key for one payment-to-invoice application; the same retry reuses it."""
+    return f"{customer_id}:{payment_id}:{invoice_number}"
+
+
 class MockNetSuiteClient:
     """Simulated NetSuite API backed by the shared seeded JSON client."""
 
@@ -115,15 +120,25 @@ class NetSuiteHttpClient:
         return self._access_token  # type: ignore[return-value]
 
     # ---------------------------------------------------------- requests
-    def _request(self, method: str, path: str, params: Optional[dict] = None, json_body: Optional[dict] = None) -> dict:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: Optional[dict] = None,
+        json_body: Optional[dict] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> dict:
         def call() -> dict:
             token = self._get_token()
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            if idempotency_key:
+                headers["Idempotency-Key"] = idempotency_key
             response = self.session.request(
                 method,
                 f"{self.base_url}{path}",
                 params=params,
                 json=json_body,
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                headers=headers,
                 timeout=30,
             )
             if response.status_code == 401 and self._access_token:
@@ -159,6 +174,7 @@ class NetSuiteHttpClient:
         ]
 
     def apply_payment(self, customer_id: str, payment_id: str, invoice_number: str, amount: float, paid_at: Optional[str] = None) -> dict:
+        key = writeback_idempotency_key(customer_id, payment_id, invoice_number)
         return self._request(
             "POST",
             "/invoice/payment-applied",
@@ -168,7 +184,9 @@ class NetSuiteHttpClient:
                 "invoice_number": invoice_number,
                 "amount": amount,
                 "paid_at": paid_at,
+                "idempotency_key": key,
             },
+            idempotency_key=key,
         )
 
     def create_exception(self, customer_id: str, payload: dict) -> dict:

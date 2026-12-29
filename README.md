@@ -135,6 +135,18 @@ docker compose up --build
 
 The adapter runs `reconcile --write-back` at start, writes reports to the
 `adapter_state` volume, then sleeps until the customer's cron schedule.
+
+To deploy a released image instead of building locally, push a version tag
+(`vX.Y.Z`). CI runs the tests and Docker smoke test, then publishes
+`ghcr.io/<owner>/<repo>:X.Y.Z` (plus `X.Y` and `X`, and `latest` for stable
+releases). Pull and start that fixed version with:
+
+```bash
+export ADAPTER_IMAGE=ghcr.io/kshitiz305/cash-app-connector:0.1.0
+docker compose pull adapter
+docker compose up -d --no-build adapter
+```
+
 Check the result:
 
 ```bash

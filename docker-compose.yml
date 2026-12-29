@@ -1,7 +1,9 @@
 services:
   adapter:
     build: .
-    image: stuut-cash-app-adapter:latest
+    # Default builds locally. Set ADAPTER_IMAGE to a released image to pull instead,
+    # for example ADAPTER_IMAGE=ghcr.io/kshitiz305/cash-app-connector:0.1.0
+    image: ${ADAPTER_IMAGE:-stuut-cash-app-adapter:latest}
     container_name: stuut-cash-app-adapter
     env_file:
       - path: .env

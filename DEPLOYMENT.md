@@ -82,6 +82,32 @@ What happens:
    To keep the endpoint off the network, remove the `ports` entry from
    `docker-compose.yml` or change the host side to `127.0.0.1:9090:9090`.
 
+### Deploy a released image (GitHub Container Registry)
+
+Pushing a release tag (`vX.Y.Z`) runs the CI tests and Docker smoke test. If
+they pass, CI publishes the image as:
+
+- `ghcr.io/kshitiz305/cash-app-connector:X.Y.Z` (fixed version)
+- `ghcr.io/kshitiz305/cash-app-connector:X.Y` and `:X` (moving minor/major)
+- `ghcr.io/kshitiz305/cash-app-connector:latest` (stable releases only)
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Deploy a fixed version instead of building locally:
+
+```bash
+export ADAPTER_IMAGE=ghcr.io/kshitiz305/cash-app-connector:0.1.0
+docker compose pull adapter
+docker compose up -d --no-build adapter
+```
+
+If the package is private, log in first with a GitHub token that has
+`read:packages`: `docker login ghcr.io`. To make pulls public, set the package
+visibility to Public in the repository's Packages settings.
+
 ### Real SFTP: host key pinning
 
 The adapter checks the SFTP server host key against a pinned `known_hosts`

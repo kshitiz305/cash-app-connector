@@ -108,6 +108,48 @@ If the package is private, log in first with a GitHub token that has
 `read:packages`: `docker login ghcr.io`. To make pulls public, set the package
 visibility to Public in the repository's Packages settings.
 
+### Verify a released image (SBOM and signature)
+
+The publish job does three more things for every release tag:
+
+1. It generates a Software Bill of Materials (SBOM) for the image with Syft in
+   SPDX JSON format. The SBOM lists every package and its version inside the
+   image. It is uploaded as a workflow artifact named `sbom-<tag>` (for
+   example `sbom-v0.1.1`).
+2. It signs the image digest with cosign, using keyless signing (no key to
+   manage). The signature is stored in the registry next to the image.
+3. It attaches the SBOM to the image as a signed attestation.
+
+Check a deployed image with cosign (install from
+https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```bash
+cosign verify \
+  --certificate-identity "https://github.com/kshitiz305/cash-app-connector/.github/workflows/ci.yml@refs/tags/v0.1.1" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/kshitiz305/cash-app-connector@sha256:<digest>
+
+cosign verify-attestation \
+  --type spdxjson \
+  --certificate-identity "https://github.com/kshitiz305/cash-app-connector/.github/workflows/ci.yml@refs/tags/v0.1.1" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/kshitiz305/cash-app-connector@sha256:<digest>
+```
+
+Use the tag in the identity that matches the release you verify. To see the
+packages in the SBOM:
+
+```bash
+cosign download attestation \
+  ghcr.io/kshitiz305/cash-app-connector@sha256:<digest> \
+  | python3 -c "import sys, json, base64; d = json.load(sys.stdin); print(json.dumps(json.loads(base64.b64decode(d['payload'])), indent=2))"
+```
+
+The workflow runs the same `cosign verify` and `cosign verify-attestation`
+checks before the job ends, so a release fails if the signature or attestation
+is missing. The signature and attestation are stored as their own OCI objects;
+they do not change the image tags.
+
 ### Real SFTP: host key pinning
 
 The adapter checks the SFTP server host key against a pinned `known_hosts`

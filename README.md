@@ -139,7 +139,10 @@ The adapter runs `reconcile --write-back` at start, writes reports to the
 To deploy a released image instead of building locally, push a version tag
 (`vX.Y.Z`). CI runs the tests and Docker smoke test, then publishes
 `ghcr.io/<owner>/<repo>:X.Y.Z` (plus `X.Y` and `X`, and `latest` for stable
-releases). Pull and start that fixed version with:
+releases). For each release, CI also generates an SBOM (SPDX JSON, uploaded
+as an artifact), signs the image digest with cosign (keyless), and attaches the
+SBOM to the image as a signed attestation. See `DEPLOYMENT.md` for the
+verification commands. Pull and start that fixed version with:
 
 ```bash
 export ADAPTER_IMAGE=ghcr.io/kshitiz305/cash-app-connector:0.1.0

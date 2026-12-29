@@ -137,9 +137,11 @@ The adapter runs `reconcile --write-back` at start, writes reports to the
 `adapter_state` volume, then sleeps until the customer's cron schedule.
 
 To deploy a released image instead of building locally, push a version tag
-(`vX.Y.Z`). CI runs the tests and Docker smoke test, then publishes
+(`vX.Y.Z`). CI first checks the tag: it must be `vMAJOR.MINOR.PATCH`, it must
+point to a commit on `main`, and that commit must already have passing tests on
+`main`. Then CI runs the tests and Docker smoke test, and publishes
 `ghcr.io/<owner>/<repo>:X.Y.Z` (plus `X.Y` and `X`, and `latest` for stable
-releases). For each release, CI also generates an SBOM (SPDX JSON, uploaded
+releases). A tag that fails a check is rejected and nothing is published. For each release, CI also generates an SBOM (SPDX JSON, uploaded
 as an artifact), signs the image digest with cosign (keyless), and attaches the
 SBOM to the image as a signed attestation. See `DEPLOYMENT.md` for the
 verification commands. Pull and start that fixed version with:

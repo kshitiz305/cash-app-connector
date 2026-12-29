@@ -74,11 +74,61 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  validate-tag:
+    runs-on: ubuntu-latest
+    # Runs on every tag push. A bad tag fails the workflow, and publish does not run.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 1. The tag must be a release version: vMAJOR.MINOR.PATCH (no prefix, no suffix).
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag '$TAG' is not a release version. Use vMAJOR.MINOR.PATCH, for example v0.1.0."
+            exit 1
+          fi
+          echo "Tag format OK: $TAG"
+
+          # 2. The tagged commit must be on main.
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Tag $TAG points to commit $SHA, which is not on main. Tag a commit on main only."
+            exit 1
+          fi
+          echo "Commit $SHA is on main"
+
+          # 3. That commit must already have a passing CI run on main with a green test job.
+          runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push&status=success&per_page=5" --jq '.workflow_runs[].id')
+          if [ -z "$runs" ]; then
+            echo "::error::Commit $SHA has no successful CI run on main. Push it to main and wait for CI before tagging."
+            exit 1
+          fi
+          for run_id in $runs; do
+            if gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '.jobs[] | select(.name == "test" and .conclusion == "success") | .id' | grep -q .; then
+              echo "Commit $SHA has a passing test job in main run $run_id"
+              exit 0
+            fi
+          done
+          echo "::error::Commit $SHA has no successful test job in a CI run on main."
+          exit 1
+
   publish:
     runs-on: ubuntu-latest
-    # Only release tags (v1.2.3) publish an image; branch pushes and PRs skip it.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, docker]
+    # Only release tags reach this job, and only after validate-tag, test and docker pass.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [validate-tag, test, docker]
     permissions:
       contents: read
       packages: write

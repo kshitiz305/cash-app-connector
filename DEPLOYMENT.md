@@ -96,6 +96,19 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
+Tag rules (checked by the `validate-tag` CI job):
+
+- The tag name must be `vMAJOR.MINOR.PATCH` (for example `v0.1.1`). Tags like
+  `v0.1`, `v1.2.3-rc1`, `release-1` or `v01.2.3` fail the check and nothing is
+  published.
+- The tag must point to a commit on `main`.
+- That commit must already have a passing CI run on `main`, with a green
+  `test` job. Push to `main`, wait for CI, then tag.
+
+If a tag fails a rule, the workflow fails and the `publish` job does not run.
+To fix it, delete the bad tag locally and on the remote
+(`git push origin :refs/tags/<tag>`), then create the correct tag.
+
 Deploy a fixed version instead of building locally:
 
 ```bash

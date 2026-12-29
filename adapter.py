@@ -5,6 +5,7 @@ Commands:
   python adapter.py ingest          --customer customer-a
   python adapter.py match           --customer customer-a
   python adapter.py reconcile       --customer customer-a --write-back
+  python adapter.py reconcile       --customer customer-a --dry-run
   python adapter.py eval            --customer customer-a
   python adapter.py config-validate --customer customer-a
   python adapter.py list-dlq        --customer customer-a
@@ -72,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
         add_common(p)
         if name == "reconcile":
             p.add_argument("--write-back", action="store_true", help="push matched payments and exceptions to the ERP")
+            p.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="show which ERP writes reconcile would make, without changing the ERP or local state",
+            )
         if name == "daemon":
             run_group = p.add_mutually_exclusive_group()
             run_group.add_argument("--run-now", dest="run_now", action="store_true", default=True, help="run reconciliation at start (default)")
@@ -140,13 +146,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "reconcile":
-            report = reconcile(cfg, env, config_name, write_back=bool(args.write_back), logger=logger)
+            report = reconcile(
+                cfg, env, config_name,
+                write_back=bool(args.write_back),
+                dry_run=bool(args.dry_run),
+                logger=logger,
+            )
             print(json.dumps({
                 "command": "reconcile",
                 **_customer(cfg, config_name),
+                "dry_run": report["dry_run"],
                 "report_path": report["report_path"],
                 "summary": report["summary"],
                 "write_back": report["write_back"],
+                "planned": report["planned"],
                 "dlq": report["dlq"],
                 "totals": report["totals"],
             }))

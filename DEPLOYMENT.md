@@ -139,11 +139,38 @@ export NETSUITE_REALM_ID=1234567_SB1 SFTP_HOST=local SFTP_LOCAL_DIR=sample_data 
 .venv/bin/python adapter.py ingest          --customer customer-a
 .venv/bin/python adapter.py match           --customer customer-a
 .venv/bin/python adapter.py reconcile       --customer customer-a --write-back
+.venv/bin/python adapter.py reconcile       --customer customer-a --dry-run
 .venv/bin/python adapter.py eval            --customer customer-a
 ```
 
 `adapter.py` reads a `.env` file in the repo root if present, but never
 overrides variables that are already set.
+
+### Dry run (no ERP writes)
+
+Before the first real write-back, or after a config change, check the plan:
+
+```bash
+.venv/bin/python adapter.py reconcile --customer customer-a --dry-run
+# In Docker:
+docker compose run --rm adapter reconcile --customer customer-a --dry-run
+```
+
+`--dry-run` runs ingest, match and write-back planning on a temporary copy of
+the database. It changes nothing in the ERP or the live database and sends no
+notifications. The JSON output has `dry_run: true` and a `planned` object:
+
+- `invoice_write_backs`: payment-to-invoice applications that would be sent.
+- `exceptions_to_create`: exception records that would be opened.
+- `exceptions_to_resolve`: open exception records that would be closed.
+
+`write_back.invoices_updated` and `write_back.exceptions_resolved` stay `0`.
+The counts `write_back.would_update_invoices`,
+`write_back.would_create_exceptions` and
+`write_back.would_resolve_exceptions` give the plan size. The report is saved
+as `reports/reconciliation_dry_run_<customer>_<UTC>.json` and does not replace
+`latest_<customer>.json`. `--dry-run` implies write-back planning, so
+`--write-back` is not needed with it.
 
 ## 5. Onboard a new customer
 

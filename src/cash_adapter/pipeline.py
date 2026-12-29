@@ -281,6 +281,63 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
 
 
 # ------------------------------------------------------------------ write-back
+class _DryRunERP:
+    """Read-only ERP wrapper: delegates reads and records writes without sending them."""
+
+    def __init__(self, erp: Any, planned: dict[str, list[dict]]):
+        self._erp = erp
+        self._planned = planned
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._erp, name)
+
+    def apply_payment(
+        self,
+        customer_id: str,
+        payment_id: str,
+        invoice_number: str,
+        amount: float,
+        paid_at: Optional[str] = None,
+    ) -> dict:
+        self._planned["invoice_write_backs"].append({
+            "action": "apply_payment",
+            "customer_id": customer_id,
+            "payment_id": payment_id,
+            "invoice_number": invoice_number,
+            "amount_usd": amount,
+            "paid_at": paid_at,
+        })
+        return {"invoice_status": "would_apply", "application_id": f"DRYRUN-{payment_id}-{invoice_number}"}
+
+    def create_exception(self, customer_id: str, payload: dict) -> dict:
+        self._planned["exceptions_to_create"].append({
+            "action": "create_exception",
+            "customer_id": customer_id,
+            "payment_id": payload.get("payment_id"),
+            "payer_name": payload.get("payer_name"),
+            "amount_usd": payload.get("amount_usd"),
+            "invoice_number": payload.get("invoice_number"),
+            "reason": payload.get("reason"),
+            "kind": payload.get("kind", "payment"),
+        })
+        planned_id = str(payload.get("payment_id", "unknown")).replace(":", "-")
+        return {"exception_id": f"DRYRUN-{planned_id}"}
+
+    def resolve_exception(
+        self,
+        customer_id: str,
+        exception_id: str,
+        resolution: Optional[str] = None,
+    ) -> dict:
+        self._planned["exceptions_to_resolve"].append({
+            "action": "resolve_exception",
+            "customer_id": customer_id,
+            "exception_id": exception_id,
+            "resolution": resolution,
+        })
+        return {"exception_id": exception_id, "status": "would_resolve"}
+
+
 def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -> dict:
     rows = store.matched_pending_writeback(cfg.customer_id)
     updated = 0
@@ -318,7 +375,16 @@ def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logge
     return {"invoices_updated": updated, "errors": errors}
 
 
-def route_unmatched(cfg: Any, store: Storage, erp: Any, env: Mapping[str, str], match_summary: dict, logger: logging.Logger) -> dict:
+def route_unmatched(
+    cfg: Any,
+    store: Storage,
+    erp: Any,
+    env: Mapping[str, str],
+    match_summary: dict,
+    logger: logging.Logger,
+    *,
+    notify_enabled: bool = True,
+) -> dict:
     """Create exception records for new unmatched amounts (and exception-routed leftovers), then notify once per exception."""
     items = list(match_summary.get("unmatched_payments", []))
     # Read exception-routed leftovers from the DLQ so earlier runs are included.
@@ -368,7 +434,7 @@ def route_unmatched(cfg: Any, store: Storage, erp: Any, env: Mapping[str, str], 
         logger.warning("exception record created", extra={"event": "exception.created", "customer_id": cfg.customer_id, "exception_id": exception_id, "payment_id": item["payment_id"], "routed_to": routed_to})
 
     channels: list[str] = []
-    if created_items and (routing.slack_webhook or routing.email):
+    if notify_enabled and created_items and (routing.slack_webhook or routing.email):
         lines = [
             f"Cash application exception: {cfg.customer_id}",
             f"New unmatched payments: {len(created_items)}",
@@ -432,78 +498,144 @@ def reconcile(
     config_name: str,
     *,
     write_back: bool = False,
+    dry_run: bool = False,
     logger: Optional[logging.Logger] = None,
     store: Optional[Storage] = None,
     erp: Any = None,
     files: Optional[list[RawFile]] = None,
 ) -> dict:
+    """Run ingest, match and reconcile. With dry_run, plan ERP writes on a copy of the state.
+
+    A dry run never changes the live database, the ERP, or notifications. It writes a
+    separate report file and does not replace the latest report.
+    """
     logger = logger or logging.getLogger("cash_adapter.pipeline")
-    store = store or Storage(env.get("DB_PATH", "data/adapter.sqlite"))
-    erp = erp or build_erp_client(cfg, env, logger)
-    run_at = utcnow()
+    db_path = env.get("DB_PATH", "data/adapter.sqlite")
+    if store is None:
+        live_store = Storage(":memory:") if dry_run and not Path(db_path).exists() else Storage(db_path)
+    else:
+        live_store = store
 
-    if files is None:
-        files = fetch_files(cfg, env)
-    ingest_summary = ingest_files(cfg, store, files, logger)
-    match_summary = match_payments(cfg, store, erp, logger)
-
-    write_back_summary: dict[str, Any] = {
-        "enabled": write_back,
-        "invoices_updated": 0,
-        "errors": [],
-        "exceptions_resolved": 0,
-        "exception_errors": [],
+    planned: dict[str, list[dict]] = {
+        "invoice_write_backs": [],
+        "exceptions_to_create": [],
+        "exceptions_to_resolve": [],
     }
-    routing_summary: dict[str, Any] = {"exceptions_created": 0, "channels": []}
-    if write_back:
-        write_back_summary.update(write_back_matched(cfg, store, erp, logger))
-        routing_summary = route_unmatched(cfg, store, erp, env, match_summary, logger)
-        resolution_summary = resolve_recovered_exceptions(cfg, store, erp, logger)
-        write_back_summary["exceptions_resolved"] = resolution_summary["exceptions_resolved"]
-        write_back_summary["exception_errors"] = resolution_summary["exception_errors"]
+    temp_dir: Optional[tempfile.TemporaryDirectory] = None
+    if dry_run:
+        temp_dir = tempfile.TemporaryDirectory()
+        try:
+            work_store = live_store.snapshot(Path(temp_dir.name) / "dry_run.sqlite")
+        except Exception:
+            temp_dir.cleanup()
+            if store is None:
+                live_store.close()
+            raise
+        work_erp = _DryRunERP(erp or build_erp_client(cfg, env, logger), planned)
+    else:
+        work_store = live_store
+        work_erp = erp or build_erp_client(cfg, env, logger)
 
-    report = {
-        "report_type": "reconciliation",
-        "customer_id": cfg.customer_id,
-        "config": config_name,
-        "run_at": run_at,
-        "ingest": ingest_summary,
-        "match": {k: v for k, v in match_summary.items() if k not in ("matched_payments", "unmatched_payments", "leftover_payments")},
-        "write_back": write_back_summary,
-        "summary": {
-            "matched": match_summary["matched"],
-            "unmatched": match_summary["unmatched"],
-            "leftovers": match_summary["leftovers"],
-            "exceptions": routing_summary["exceptions_created"],
-            "duplicates": ingest_summary["duplicates"],
-            "rejected": ingest_summary["rejected"],
-        },
-        "channels": routing_summary["channels"],
-        "matched_payments": match_summary["matched_payments"],
-        "unmatched_payments": match_summary["unmatched_payments"],
-        "leftover_payments": match_summary["leftover_payments"],
-        "dlq": [
-            {
-                "payment_id": row["payment_id"],
-                "status": row["status"],
-                "attempts": row["attempts"],
-                "reason": row["reason"],
-                "resolution": row["resolution"],
-            }
-            for row in store.get_dlq(cfg.customer_id)
-        ],
-        "totals": store.counts(cfg.customer_id),
-    }
+    try:
+        effective_write_back = bool(write_back or dry_run)
+        run_at = utcnow()
+        if files is None:
+            files = fetch_files(cfg, env)
+        ingest_summary = ingest_files(cfg, work_store, files, logger)
+        match_summary = match_payments(cfg, work_store, work_erp, logger)
 
-    reports_dir = Path(env.get("REPORTS_DIR", "reports"))
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    stamp = run_at.replace(":", "").replace("-", "")
-    report_path = reports_dir / f"reconciliation_{config_name}_{stamp}.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    (reports_dir / f"latest_{config_name}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    report["report_path"] = str(report_path)
-    logger.info("reconciliation finished", extra={"event": "reconcile.summary", "customer_id": cfg.customer_id, "report_path": str(report_path), **report["summary"]})
-    return report
+        write_back_summary: dict[str, Any] = {
+            "enabled": effective_write_back,
+            "dry_run": dry_run,
+            "invoices_updated": 0,
+            "errors": [],
+            "exceptions_resolved": 0,
+            "exception_errors": [],
+        }
+        routing_summary: dict[str, Any] = {"exceptions_created": 0, "channels": []}
+        if effective_write_back:
+            matched_writes = write_back_matched(cfg, work_store, work_erp, logger)
+            routing_summary = route_unmatched(
+                cfg, work_store, work_erp, env, match_summary, logger, notify_enabled=not dry_run
+            )
+            resolution_summary = resolve_recovered_exceptions(cfg, work_store, work_erp, logger)
+            if dry_run:
+                # Planned counts are reported separately; the live ERP was not changed.
+                write_back_summary["would_update_invoices"] = len(planned["invoice_write_backs"])
+                write_back_summary["would_create_exceptions"] = len(planned["exceptions_to_create"])
+                write_back_summary["would_resolve_exceptions"] = len(planned["exceptions_to_resolve"])
+                write_back_summary["errors"] = matched_writes["errors"]
+                write_back_summary["exception_errors"] = resolution_summary["exception_errors"]
+            else:
+                write_back_summary.update(matched_writes)
+                write_back_summary["exceptions_resolved"] = resolution_summary["exceptions_resolved"]
+                write_back_summary["exception_errors"] = resolution_summary["exception_errors"]
+
+        report = {
+            "report_type": "reconciliation",
+            "dry_run": dry_run,
+            "customer_id": cfg.customer_id,
+            "config": config_name,
+            "run_at": run_at,
+            "ingest": ingest_summary,
+            "match": {k: v for k, v in match_summary.items() if k not in ("matched_payments", "unmatched_payments", "leftover_payments")},
+            "write_back": write_back_summary,
+            "planned": planned,
+            "summary": {
+                "matched": match_summary["matched"],
+                "unmatched": match_summary["unmatched"],
+                "leftovers": match_summary["leftovers"],
+                "exceptions": routing_summary["exceptions_created"],
+                "duplicates": ingest_summary["duplicates"],
+                "rejected": ingest_summary["rejected"],
+            },
+            "channels": routing_summary["channels"],
+            "matched_payments": match_summary["matched_payments"],
+            "unmatched_payments": match_summary["unmatched_payments"],
+            "leftover_payments": match_summary["leftover_payments"],
+            "dlq": [
+                {
+                    "payment_id": row["payment_id"],
+                    "status": row["status"],
+                    "attempts": row["attempts"],
+                    "reason": row["reason"],
+                    "resolution": row["resolution"],
+                }
+                for row in live_store.get_dlq(cfg.customer_id)
+            ],
+            "totals": live_store.counts(cfg.customer_id),
+        }
+
+        reports_dir = Path(env.get("REPORTS_DIR", "reports"))
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        stamp = run_at.replace(":", "").replace("-", "")
+        prefix = "reconciliation_dry_run" if dry_run else "reconciliation"
+        report_path = reports_dir / f"{prefix}_{config_name}_{stamp}.json"
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if not dry_run:
+            (reports_dir / f"latest_{config_name}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        report["report_path"] = str(report_path)
+        if dry_run:
+            logger.info(
+                "dry run finished; no ERP writes sent",
+                extra={
+                    "event": "reconcile.dry_run",
+                    "customer_id": cfg.customer_id,
+                    "invoice_write_backs": len(planned["invoice_write_backs"]),
+                    "exceptions_to_create": len(planned["exceptions_to_create"]),
+                    "exceptions_to_resolve": len(planned["exceptions_to_resolve"]),
+                    "report_path": str(report_path),
+                },
+            )
+        logger.info("reconciliation finished", extra={"event": "reconcile.summary", "customer_id": cfg.customer_id, "report_path": str(report_path), **report["summary"]})
+        return report
+    finally:
+        if dry_run:
+            work_store.close()
+            if temp_dir is not None:
+                temp_dir.cleanup()
+            if store is None:
+                live_store.close()
 
 
 # ----------------------------------------------------------------------- eval

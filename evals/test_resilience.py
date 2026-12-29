@@ -352,6 +352,132 @@ def test_match_payments_ignores_corrupt_leftover_dlq_payload(tmp_path):
     assert row["status"] == "open" and row["attempts"] == 1
 
 
+# ------------------------------------------------------------------- dry run
+def test_reconcile_dry_run_plans_erp_writes_without_changing_state(tmp_path):
+    base = cfg_for("customer-a")
+    cfg = replace(base, exception_routing=replace(base.exception_routing, slack_webhook=None, email=None))
+    env = {"DB_PATH": str(tmp_path / "adapter.sqlite"), "REPORTS_DIR": str(tmp_path / "reports")}
+    mock_path = tmp_path / "mock.json"
+    erp = FlakyERP(mock_path, SEED)
+    before = mock_path.read_text(encoding="utf-8")
+    content = (
+        "payment_date,amount,customer_name,invoice_reference,payment_method,remittance_notes\n"
+        "2026-12-18,12500.00,Bishop Lifting Products,BL-1001,ACH,Payment for BL-1001\n"
+        "2026-12-19,777.77,Unknown Payer,BL-9999,Check,No matching invoice\n"
+    ).encode()
+    files = [RawFile("payment_dry.csv", content)]
+
+    report = reconcile(cfg, env, "customer-a", write_back=True, dry_run=True, logger=LOGGER, erp=erp, files=files)
+
+    assert report["dry_run"] is True
+    planned = report["planned"]
+    assert [item["invoice_number"] for item in planned["invoice_write_backs"]] == ["BL-1001"]
+    assert planned["invoice_write_backs"][0]["amount_usd"] == 12500.0
+    assert planned["invoice_write_backs"][0]["payment_id"].startswith("pay_")
+    assert len(planned["exceptions_to_create"]) == 1
+    assert planned["exceptions_to_create"][0]["amount_usd"] == 777.77
+    assert planned["exceptions_to_create"][0]["invoice_number"] == "BL-9999"
+    assert planned["exceptions_to_resolve"] == []
+
+    assert report["write_back"]["enabled"] is True
+    assert report["write_back"]["dry_run"] is True
+    assert report["write_back"]["invoices_updated"] == 0
+    assert report["write_back"]["exceptions_resolved"] == 0
+    assert report["write_back"]["would_update_invoices"] == 1
+    assert report["write_back"]["would_create_exceptions"] == 1
+    assert report["write_back"]["would_resolve_exceptions"] == 0
+    assert report["summary"]["matched"] == 1 and report["summary"]["unmatched"] == 1
+    assert report["summary"]["exceptions"] == 1
+
+    # The ERP file, live database, and latest report are all unchanged.
+    assert erp.apply_calls == []
+    assert mock_path.read_text(encoding="utf-8") == before
+    assert not Path(env["DB_PATH"]).exists()
+    dry_report = Path(report["report_path"])
+    assert dry_report.is_file() and "dry_run" in dry_report.name
+    assert not (tmp_path / "reports" / "latest_customer-a.json").exists()
+
+    # The same files still apply on the next real run: the dry run consumed nothing.
+    real = reconcile(cfg, env, "customer-a", write_back=True, logger=LOGGER, erp=erp, files=files)
+    assert real["dry_run"] is False
+    assert real["planned"] == {"invoice_write_backs": [], "exceptions_to_create": [], "exceptions_to_resolve": []}
+    assert real["write_back"]["invoices_updated"] == 1
+    assert real["summary"]["exceptions"] == 1
+    assert erp.apply_calls == ["BL-1001"]
+    data = json.loads(mock_path.read_text(encoding="utf-8"))
+    assert len(data["applications"]) == 1
+    assert len(data["exceptions"]) == 1 and data["exceptions"][0]["status"] == "open"
+
+
+def test_reconcile_dry_run_plans_exception_resolution_without_resolving(tmp_path):
+    base = cfg_for("customer-a")
+    cfg = replace(base, exception_routing=replace(base.exception_routing, slack_webhook=None, email=None))
+    env = {"DB_PATH": str(tmp_path / "adapter.sqlite"), "REPORTS_DIR": str(tmp_path / "reports")}
+    mock_path = tmp_path / "mock.json"
+    erp = FlakyERP(mock_path, SEED)
+    content = (
+        "payment_date,amount,customer_name,invoice_reference,payment_method,remittance_notes\n"
+        "2026-12-19,777.77,Unknown Payer,BL-9999,Check,No matching invoice\n"
+    ).encode()
+    first = reconcile(cfg, env, "customer-a", write_back=True, logger=LOGGER, erp=erp,
+                      files=[RawFile("payment_dry2.csv", content)])
+    assert first["summary"]["exceptions"] == 1
+
+    _add_invoice(mock_path, "bishop-lifting", {
+        "invoice_id": "NS-BL-9999", "invoice_number": "BL-9999", "customer_name": "Unknown Payer",
+        "balance_due": 777.77, "currency": "USD", "status": "open",
+    })
+    erp = FlakyERP(mock_path, SEED)
+    dry = reconcile(cfg, env, "customer-a", write_back=True, dry_run=True, logger=LOGGER, erp=erp, files=[])
+    assert [item["invoice_number"] for item in dry["planned"]["invoice_write_backs"]] == ["BL-9999"]
+    assert [item["exception_id"] for item in dry["planned"]["exceptions_to_resolve"]] == ["EXC-00001"]
+    assert dry["write_back"]["invoices_updated"] == 0
+    assert dry["write_back"]["would_update_invoices"] == 1
+    assert dry["write_back"]["would_resolve_exceptions"] == 1
+    assert erp.apply_calls == []
+    erp_data = json.loads(mock_path.read_text(encoding="utf-8"))
+    assert erp_data["applications"] == []
+    assert erp_data["exceptions"][0]["status"] == "open"
+
+    live = Storage(env["DB_PATH"])
+    try:
+        assert len(live.open_exceptions("bishop-lifting")) == 1
+        assert live.counts("bishop-lifting")["write_backs_total"] == 0
+        dlq = live.dlq_entries("bishop-lifting", ("open",))
+        assert dlq and all(row["status"] == "open" for row in dlq)
+    finally:
+        live.close()
+
+    real = reconcile(cfg, env, "customer-a", write_back=True, logger=LOGGER, erp=erp, files=[])
+    assert real["write_back"]["invoices_updated"] == 1
+    assert real["write_back"]["exceptions_resolved"] == 1
+    assert json.loads(mock_path.read_text(encoding="utf-8"))["exceptions"][0]["status"] == "resolved"
+
+
+def test_cli_reconcile_dry_run_shows_plan_and_changes_nothing(tmp_path):
+    data_dir = tmp_path / "data"
+    shutil.copytree(ROOT / "sample_data" / "inbound", data_dir / "inbound")
+    env = _cli_env(tmp_path, SFTP_LOCAL_DIR=str(data_dir))
+
+    result = _run(ROOT / "adapter.py", env, "reconcile", "--customer", "customer-a", "--dry-run")
+    assert result.returncode == 0, result.stderr
+    payload = _last_json(result.stdout)
+    assert payload["dry_run"] is True
+    assert payload["write_back"]["dry_run"] is True
+    assert payload["write_back"]["invoices_updated"] == 0
+    assert payload["write_back"]["would_update_invoices"] == 6
+    assert payload["write_back"]["would_create_exceptions"] == 2
+    assert len(payload["planned"]["invoice_write_backs"]) == 6
+    assert len(payload["planned"]["exceptions_to_create"]) == 2
+    assert payload["summary"]["matched"] == 5 and payload["summary"]["unmatched"] == 1
+    assert not Path(env["DB_PATH"]).exists()
+    dry_report = Path(payload["report_path"])
+    assert dry_report.is_file() and "dry_run" in dry_report.name
+    assert not (tmp_path / "reports" / "latest_customer-a.json").exists()
+    erp_state = json.loads(Path(env["MOCK_NETSUITE_DATA"]).read_text(encoding="utf-8"))
+    assert erp_state["applications"] == [] and erp_state["exceptions"] == []
+
+
 # ------------------------------------------------------- write-back failures
 class FlakyERP(MockNetSuiteClient):
     def __init__(self, data_path, seed_path=None):

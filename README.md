@@ -72,6 +72,13 @@ Key design points:
   the payment twice. The mock ERP de-duplicates by the same pair. When a
   recovered payment or leftover is written back, the open ERP exception is
   resolved too.
+- **Dry run before write-back.** `reconcile --dry-run` shows the exact ERP
+  actions: invoice write-backs, exception records to create, and open
+  exceptions to resolve. It uses a temporary copy of the database, so the ERP,
+  the live database and notifications do not change. It writes a separate
+  report (`reconciliation_dry_run_<customer>_<UTC>.json`) and does not replace
+  `latest_<customer>.json`. `--dry-run` implies write-back planning, so
+  `--write-back` is not needed with it.
 - **Quality gates before go-live.** `eval` checks schema validity, duplicate
   detection and precision/recall against a held-out, manually matched sample.
 
@@ -133,6 +140,7 @@ export NETSUITE_REALM_ID=1234567_SB1 SFTP_HOST=local SFTP_LOCAL_DIR=sample_data 
 .venv/bin/python adapter.py ingest          --customer customer-a
 .venv/bin/python adapter.py match           --customer customer-a
 .venv/bin/python adapter.py reconcile       --customer customer-a --write-back
+.venv/bin/python adapter.py reconcile       --customer customer-a --dry-run
 .venv/bin/python adapter.py eval            --customer customer-a
 .venv/bin/python adapter.py list-dlq        --customer customer-a
 .venv/bin/python adapter.py close-dlq       --customer customer-a --payment-id '<id>' --note 'reviewed'

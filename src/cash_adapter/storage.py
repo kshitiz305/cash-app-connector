@@ -204,6 +204,17 @@ class Storage:
         with self._lock:
             self._conn.close()
 
+    def snapshot(self, target: str | Path) -> "Storage":
+        """Copy the current database to target and return a Storage on the copy."""
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        dest = sqlite3.connect(str(target))
+        try:
+            with self._lock:
+                self._conn.backup(dest)
+        finally:
+            dest.close()
+        return Storage(target)
+
     # ---------------------------------------------------------------- files
     def file_already_processed(self, customer_id: str, filename: str, sha256: str) -> bool:
         with self._lock:

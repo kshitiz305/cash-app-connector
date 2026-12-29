@@ -15,9 +15,14 @@ services:
       REPORTS_DIR: /state/reports
       EVAL_REPORT_PATH: /state/eval_report.json
       CONFIG_DIR: /app/config
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: "9090"
     volumes:
       - ./sample_data:/data:ro
       - adapter_state:/state
+    ports:
+      # Health endpoint (/health) and Prometheus metrics (/metrics).
+      - "${METRICS_PORT:-9090}:9090"
     restart: unless-stopped
     # Runs reconcile (with write-back) at start, then on the customer's cron.
     command: ["daemon", "--customer", "customer-a", "--run-now"]
@@ -35,6 +40,9 @@ services:
       - mock_netsuite_state:/state
     ports:
       - "8100:8100"
+    # The mock server does not run the daemon metrics endpoint.
+    healthcheck:
+      disable: true
     # The image entrypoint is adapter.py, so replace it for the mock server.
     entrypoint: ["python", "mock_netsuite/server.py"]
 

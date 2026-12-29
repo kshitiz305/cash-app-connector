@@ -57,6 +57,9 @@ jobs:
             if docker compose logs adapter 2>&1 | grep -q '"event": "daemon.run_complete"'; then
               # The first reconcile run finished and the container is still running.
               docker compose exec -T adapter test -f /state/reports/latest_customer-a.json
+              # Health probe (same command as the Docker HEALTHCHECK) and metrics endpoint.
+              docker compose exec -T adapter python -m cash_adapter.healthcheck
+              docker compose exec -T adapter python -c "import urllib.request; health = urllib.request.urlopen('http://127.0.0.1:9090/health', timeout=5).read().decode(); metrics = urllib.request.urlopen('http://127.0.0.1:9090/metrics', timeout=5).read().decode(); assert '\"status\": \"ok\"' in health; assert 'cash_adapter_matched_total' in metrics and 'cash_adapter_last_run_timestamp_seconds' in metrics"
               echo "smoke test passed"
               docker compose logs adapter | tail -n 20
               exit 0

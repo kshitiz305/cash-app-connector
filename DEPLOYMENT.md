@@ -45,6 +45,8 @@ Copy `.env.example` to `.env` and fill it. `.env` is git-ignored.
 | `EVAL_REPORT_PATH` | no (`eval_report.json`) | `pipeline.py` | eval report output |
 | `EVAL_MIN_PRECISION` / `EVAL_MIN_RECALL` | no (`0.95` / `0.90`) | eval gates | CI gate thresholds |
 | `LOG_LEVEL` | no (`INFO`) | logging | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `METRICS_HOST` | no (`127.0.0.1`; image `0.0.0.0`) | daemon | bind address for `/health` and `/metrics` |
+| `METRICS_PORT` | no (`9090`) | daemon, Dockerfile | port for `/health` and `/metrics` |
 
 `erp.py` picks the HTTP client only when `NETSUITE_MODE != mock`, `erp_type` is
 `netsuite`, and `NETSUITE_BASE_URL`, `NETSUITE_CLIENT_ID`,
@@ -70,6 +72,15 @@ What happens:
    write-back at start, then on the customer's `sync_schedule` (daily 06:00 for
    Bishop Lifting). YAML is re-read on every cycle, so config edits apply
    without a restart. The container uses UTC, so schedule times are UTC.
+4. The daemon serves `GET /health` and `GET /metrics` on port 9090 and compose
+   publishes that port. The image `HEALTHCHECK` calls `/health` every 30s:
+   ```bash
+   docker compose ps                         # adapter shows healthy
+   curl -s http://localhost:9090/health      # {"status": "ok", ...}
+   curl -s http://localhost:9090/metrics     # Prometheus text format
+   ```
+   To keep the endpoint off the network, remove the `ports` entry from
+   `docker-compose.yml` or change the host side to `127.0.0.1:9090:9090`.
 
 ### Real SFTP: host key pinning
 
@@ -210,6 +221,33 @@ as `reports/reconciliation_dry_run_<customer>_<UTC>.json` and does not replace
    `reports/latest_customer-c.json`.
 
 ## 6. Operations
+
+### Health and metrics
+
+- `GET /health` on `METRICS_HOST:METRICS_PORT` (default `127.0.0.1:9090`,
+  image `0.0.0.0:9090`) returns JSON: `status`, `customer_id`, `config`,
+  `last_run_at`, `last_run_status`. HTTP 200 means the daemon is running.
+- `GET /metrics` returns Prometheus text format with `customer_id` and `config`
+  labels:
+  - `cash_adapter_matched_total` (counter): payments matched across completed
+    reconcile runs.
+  - `cash_adapter_unmatched_total` (counter): payments sent to the DLQ across
+    completed reconcile runs.
+  - `cash_adapter_open_dlq` (gauge): DLQ rows with status `open` or
+    `dead_letter`.
+  - `cash_adapter_writeback_failures_total` (counter): failed ERP write-backs,
+    including exception resolve failures. Retried and later applied write-backs
+    stay counted once for each failed attempt.
+  - `cash_adapter_last_run_timestamp_seconds` (gauge): Unix time of the last
+    completed reconcile run, `0` before the first run.
+  - `cash_adapter_runs_total` (counter): completed reconcile runs.
+- Counters are stored in the `run_stats` table in `DB_PATH`, so they survive a
+  restart. Dry runs do not change them.
+- Docker marks the container unhealthy when `/health` does not answer. The
+  probe is `python -m cash_adapter.healthcheck` with a 3s timeout.
+- Alert ideas: `time() - cash_adapter_last_run_timestamp_seconds` above two
+  cron periods, `cash_adapter_open_dlq` above the team threshold, or an
+  increase in `cash_adapter_writeback_failures_total`.
 
 ### Reports and logs
 
@@ -372,3 +410,6 @@ docker compose run --rm adapter eval --customer customer-a
   (`SFTP_KNOWN_HOSTS_PATH`). Keep the file and private key out of git
   (`keys/` is ignored by `.gitignore`), readable only by the deploy user and
   the container user.
+- `/health` and `/metrics` expose counts and timestamps only, no secrets or
+  payer data. Restrict the published host port, or remove it, when the
+  endpoint must not be reachable.

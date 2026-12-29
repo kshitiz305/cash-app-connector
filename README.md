@@ -79,6 +79,15 @@ Key design points:
   report (`reconciliation_dry_run_<customer>_<UTC>.json`) and does not replace
   `latest_<customer>.json`. `--dry-run` implies write-back planning, so
   `--write-back` is not needed with it.
+- **Health and metrics for the daemon.** `adapter.py daemon` serves `GET /health`
+  (JSON status and last run) and `GET /metrics` (Prometheus text format) on
+  `METRICS_HOST:METRICS_PORT` (default `127.0.0.1:9090`; the image sets
+  `0.0.0.0:9090` and compose publishes port 9090). Metrics:
+  `cash_adapter_matched_total`, `cash_adapter_unmatched_total`,
+  `cash_adapter_open_dlq`, `cash_adapter_writeback_failures_total`,
+  `cash_adapter_last_run_timestamp_seconds`, `cash_adapter_runs_total`. The
+  image has a Docker `HEALTHCHECK` that probes `/health` with
+  `python -m cash_adapter.healthcheck`.
 - **Quality gates before go-live.** `eval` checks schema validity, duplicate
   detection and precision/recall against a held-out, manually matched sample.
 
@@ -99,6 +108,8 @@ src/cash_adapter/
   notify.py                   Slack webhook + SMTP email routing
   retry.py                    exponential backoff for 429 / 5xx
   daemon.py                   cron scheduler (sync_schedule)
+  metrics.py                  daemon HTTP /health and /metrics endpoint
+  healthcheck.py              Docker HEALTHCHECK probe for /health
 mock_netsuite/server.py       optional HTTP mock server over the same seed and client
 src/mock_netsuite/            seeded simulated NetSuite client used by the CLI and evals
   netsuite_client.py          get_open_invoices, apply_payment, create_exception, resolve_exception
@@ -129,6 +140,8 @@ Check the result:
 ```bash
 docker compose run --rm adapter eval --customer customer-a
 docker compose logs adapter | tail -n 20
+curl -s http://localhost:9090/metrics   # Prometheus metrics
+curl -s http://localhost:9090/health    # daemon health JSON
 ```
 
 ## Local CLI

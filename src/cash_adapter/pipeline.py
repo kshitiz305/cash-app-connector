@@ -606,6 +606,18 @@ def reconcile(
             "totals": live_store.counts(cfg.customer_id),
         }
 
+        if not dry_run:
+            # Dry runs use a snapshot store, so only real runs move the daemon counters.
+            failure_count = len(write_back_summary["errors"]) + len(write_back_summary["exception_errors"])
+            live_store.record_run_metrics(
+                cfg.customer_id,
+                run_at=run_at,
+                matched=match_summary["matched"],
+                unmatched=match_summary["unmatched"],
+                write_back_failures=failure_count,
+                status="ok",
+            )
+
         reports_dir = Path(env.get("REPORTS_DIR", "reports"))
         reports_dir.mkdir(parents=True, exist_ok=True)
         stamp = run_at.replace(":", "").replace("-", "")

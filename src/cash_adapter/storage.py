@@ -110,6 +110,17 @@ CREATE TABLE IF NOT EXISTS write_backs (
     claimed_at TEXT,
     PRIMARY KEY (payment_id, invoice_number)
 );
+
+-- Cumulative counters for the daemon metrics endpoint.
+CREATE TABLE IF NOT EXISTS run_stats (
+    customer_id TEXT PRIMARY KEY,
+    runs_total INTEGER NOT NULL DEFAULT 0,
+    matched_total INTEGER NOT NULL DEFAULT 0,
+    unmatched_total INTEGER NOT NULL DEFAULT 0,
+    write_back_failures_total INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    last_run_status TEXT
+);
 """
 
 
@@ -621,3 +632,53 @@ class Storage:
                 "exceptions_resolved": one("SELECT COUNT(*) FROM exceptions WHERE customer_id=? AND status='resolved'"),
                 "write_backs_total": one("SELECT COUNT(*) FROM write_backs WHERE customer_id=? AND status='applied'"),
             }
+
+    # ----------------------------------------------------------- metrics
+    def record_run_metrics(
+        self,
+        customer_id: str,
+        *,
+        run_at: str,
+        matched: int,
+        unmatched: int,
+        write_back_failures: int = 0,
+        status: str = "ok",
+    ) -> None:
+        """Add one completed run to the cumulative counters used by /metrics."""
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO run_stats (customer_id, runs_total, matched_total, unmatched_total,
+                       write_back_failures_total, last_run_at, last_run_status)
+                   VALUES (?, 1, ?, ?, ?, ?, ?)
+                   ON CONFLICT(customer_id) DO UPDATE SET
+                       runs_total = run_stats.runs_total + 1,
+                       matched_total = run_stats.matched_total + excluded.matched_total,
+                       unmatched_total = run_stats.unmatched_total + excluded.unmatched_total,
+                       write_back_failures_total = run_stats.write_back_failures_total + excluded.write_back_failures_total,
+                       last_run_at = excluded.last_run_at,
+                       last_run_status = excluded.last_run_status""",
+                (customer_id, matched, unmatched, write_back_failures, run_at, status),
+            )
+            self._conn.commit()
+
+    def run_metrics(self, customer_id: str) -> dict:
+        """Cumulative run counters plus the current open DLQ count (open + dead_letter)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM run_stats WHERE customer_id=?", (customer_id,)
+            ).fetchone()
+            open_dlq = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM unmatched_payments WHERE customer_id=? AND status IN ('open', 'dead_letter')",
+                    (customer_id,),
+                ).fetchone()[0]
+            )
+        return {
+            "runs_total": int(row["runs_total"]) if row is not None else 0,
+            "matched_total": int(row["matched_total"]) if row is not None else 0,
+            "unmatched_total": int(row["unmatched_total"]) if row is not None else 0,
+            "write_back_failures_total": int(row["write_back_failures_total"]) if row is not None else 0,
+            "last_run_at": str(row["last_run_at"]) if row is not None and row["last_run_at"] else None,
+            "last_run_status": str(row["last_run_status"]) if row is not None and row["last_run_status"] else None,
+            "open_dlq": open_dlq,
+        }

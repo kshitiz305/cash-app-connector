@@ -31,6 +31,7 @@ from cash_adapter.config import ConfigError, find_config_path, load_config, vali
 from cash_adapter.daemon import run_daemon  # noqa: E402
 from cash_adapter.erp import build_erp_client  # noqa: E402
 from cash_adapter.logging_setup import configure_logging, get_logger  # noqa: E402
+from cash_adapter.metrics import start_metrics_server  # noqa: E402
 from cash_adapter.pipeline import eval_run, ingest_files, match_payments, reconcile  # noqa: E402
 from cash_adapter.sources import fetch_files  # noqa: E402
 from cash_adapter.storage import Storage  # noqa: E402
@@ -197,13 +198,36 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "daemon":
             logger.info("starting daemon", extra={"event": "daemon.start", **_customer(cfg, config_name), "write_back": not args.no_write_back})
-            run_daemon(
-                cfg.customer_id,
-                args.config_dir,
-                write_back=not args.no_write_back,
-                run_now=args.run_now,
-                logger=logger,
-            )
+            metrics_server = None
+            metrics_store = None
+            try:
+                metrics_host = env.get("METRICS_HOST", "127.0.0.1")
+                metrics_port = int(env.get("METRICS_PORT", "9090"))
+                metrics_store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
+                metrics_server = start_metrics_server(
+                    metrics_store, cfg.customer_id, config_name,
+                    host=metrics_host, port=metrics_port, logger=logger,
+                )
+            except Exception as exc:  # noqa: BLE001 - the daemon still runs without the endpoint
+                logger.error("could not start metrics endpoint", extra={"event": "metrics.error", "error": str(exc)})
+                if metrics_store is not None:
+                    metrics_store.close()
+                    metrics_store = None
+                metrics_server = None
+            try:
+                run_daemon(
+                    cfg.customer_id,
+                    args.config_dir,
+                    write_back=not args.no_write_back,
+                    run_now=args.run_now,
+                    logger=logger,
+                )
+            finally:
+                if metrics_server is not None:
+                    metrics_server.shutdown()
+                    metrics_server.server_close()
+                if metrics_store is not None:
+                    metrics_store.close()
             return 0
     except Exception as exc:  # noqa: BLE001
         logger.exception("command failed", extra={"event": "cli.error", "command": args.command, "error": str(exc)})

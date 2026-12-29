@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from . import notify
+from . import approvals, notify
 from .erp import MockNetSuiteClient, build_erp_client
 from .matching import MatchingEngine
 from .schema import make_payment_id, map_row, validate_record
@@ -187,7 +187,9 @@ def ledger_lock(db_path):
 
 def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -> dict:
     with ledger_lock(store.path):
-        return _match_payments(cfg, store, erp, logger)
+        summary = _match_payments(cfg, store, erp, logger)
+        approvals.register(store, cfg)
+        return summary
 
 
 def _match_payments(cfg, store, erp, logger):
@@ -379,11 +381,18 @@ class _DryRunERP:
 
 
 def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -> dict:
+    with ledger_lock(store.path):
+        return _write_back_matched(cfg, store, erp, logger, approvals.register(store, cfg))
+
+
+def _write_back_matched(cfg, store, erp, logger, allowed):
     rows = store.matched_pending_writeback(cfg.customer_id)
     updated = 0
     errors: list[dict] = []
     for match in rows:
         payment_id = match["payment_id"]
+        if payment_id not in allowed:
+            continue
         invoice_number = match["invoice_number"]
         # Claim the match first so a parallel run cannot send the same application,
         # and so a retry cannot apply it twice if an earlier run already recorded it.
@@ -597,7 +606,10 @@ def _reconcile(
         if files is None:
             files = fetch_files(cfg, env)
         ingest_summary = ingest_files(cfg, work_store, files, logger)
+        if env.get("AR_REQUIRE_REVIEW") == "1":
+            approvals.require_review(work_store, cfg)
         match_summary = _match_payments(cfg, work_store, work_erp, logger)
+        allowed = approvals.register(work_store, cfg)
 
         write_back_summary: dict[str, Any] = {
             "enabled": effective_write_back,
@@ -609,7 +621,7 @@ def _reconcile(
         }
         routing_summary: dict[str, Any] = {"exceptions_created": 0, "channels": []}
         if effective_write_back:
-            matched_writes = write_back_matched(cfg, work_store, work_erp, logger)
+            matched_writes = _write_back_matched(cfg, work_store, work_erp, logger, allowed)
             routing_summary = route_unmatched(
                 cfg, work_store, work_erp, env, match_summary, logger, notify_enabled=not dry_run
             )

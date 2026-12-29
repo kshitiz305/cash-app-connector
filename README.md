@@ -6,6 +6,20 @@ Match incoming payments to open invoices, preview the proposed entries, and keep
 
 **[Run the demo](#run-the-demo) · [Inspect the results](eval_report.json) · [Financial controls](docs/FINANCIAL_CORRECTNESS.md) · [Deployment](DEPLOYMENT.md) · [Migration](docs/MIGRATION.md)**
 
+## Review payments in a browser
+
+![Cash application review queue with synthetic data](docs/workspace.png)
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+PYTHONPATH=src .venv/bin/python -m cash_adapter.workspace
+```
+
+Open **http://127.0.0.1:8040**, use the terminal token and choose **Load sample**. This local sandbox requires review and posts only to a simulator. Existing CLI deployments must opt into approval policy separately.
+
+[Walkthrough & CSV mapping](docs/WORKSPACE.md) · [Review controls](docs/APPROVALS.md) · [Email, PDF & OCR](docs/REMITTANCE.md) · [Shadow comparison & collections](docs/SHADOW.md) · [ERPNext read-only export](docs/ERPNEXT.md)
+
 ## What happens to an overpayment?
 
 A manufacturer receives **$8,420** for an invoice with **$8,400** outstanding. The difference is small enough to fall within the customer's matching tolerance. That makes the invoice a plausible match, but it doesn't authorize a $20 write-off.

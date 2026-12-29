@@ -50,6 +50,13 @@ class ExceptionRouting:
 
 
 @dataclass
+class ApprovalPolicy:
+    enabled: bool = False
+    dual_approval_at_usd: int = 10000
+    auto_exact_below_usd: int = 0
+
+
+@dataclass
 class CustomerConfig:
     customer_id: str
     erp_type: str
@@ -62,6 +69,7 @@ class CustomerConfig:
     field_mappings: dict[str, str]
     exception_routing: ExceptionRouting
     sync_schedule: str
+    approval_policy: ApprovalPolicy = field(default_factory=ApprovalPolicy)
 
 
 def _resolve_placeholders(value: Any, env: Mapping[str, str]) -> Any:
@@ -276,6 +284,19 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
         else:
             routing.create_stuut_dispute = dispute
 
+    policy = ApprovalPolicy()
+    raw_policy = data.get("approval_policy", {})
+    if not isinstance(raw_policy, dict) or set(raw_policy) - vars(policy).keys():
+        issues.append("approval_policy must be a mapping with known policy keys")
+    else:
+        policy = ApprovalPolicy(**raw_policy)
+        if not isinstance(policy.enabled, bool):
+            issues.append("approval_policy.enabled must be true or false")
+        if type(policy.dual_approval_at_usd) is not int or policy.dual_approval_at_usd <= 0:
+            issues.append("approval_policy.dual_approval_at_usd must be a positive integer")
+        if type(policy.auto_exact_below_usd) is not int or policy.auto_exact_below_usd < 0:
+            issues.append("approval_policy.auto_exact_below_usd must be a nonnegative integer")
+
     sync_schedule = data.get("sync_schedule")
     if not _cron_is_valid(sync_schedule):
         issues.append("sync_schedule must be a valid 5-field cron expression (e.g. '0 6 * * *')")
@@ -295,6 +316,7 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
         field_mappings=mappings,
         exception_routing=routing,
         sync_schedule=sync_schedule,
+        approval_policy=policy,
     )
     return cfg, []
 

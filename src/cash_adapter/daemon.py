@@ -18,7 +18,7 @@ def run_daemon(
     customer: str,
     config_dir: Path | str,
     *,
-    write_back: bool = True,
+    write_back: bool = False,
     run_now: bool = True,
     stop_event: Optional[threading.Event] = None,
     logger: Optional[logging.Logger] = None,

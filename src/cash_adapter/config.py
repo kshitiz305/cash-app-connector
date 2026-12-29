@@ -38,6 +38,8 @@ class MatchingRules:
     remittance_patterns: list[dict] = field(default_factory=list)
     allow_multi_invoice: bool = False
     leftover_action: str = "dlq"
+    minimum_score_gap: float = 0.05
+    payer_aliases: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -157,6 +159,24 @@ def validate_config_file(path: os.PathLike | str, env: Optional[Mapping[str, str
             issues.append("matching_rules.fuzzy_name_threshold must be a number in (0, 1]")
         else:
             rules.fuzzy_name_threshold = float(threshold)
+
+        aliases = raw_rules.get("payer_aliases", {})
+        if not isinstance(aliases, dict):
+            issues.append("matching_rules.payer_aliases must map payer names to customer names")
+        else:
+            for alias, customer in aliases.items():
+                if not all(isinstance(x, str) and x.strip() for x in (alias, customer)):
+                    issues.append("matching_rules.payer_aliases requires nonempty names")
+                elif alias.strip().casefold() in rules.payer_aliases:
+                    issues.append("matching_rules.payer_aliases contains a duplicate payer")
+                else:
+                    rules.payer_aliases[alias.strip().casefold()] = customer.strip()
+
+        gap = raw_rules.get("minimum_score_gap", rules.minimum_score_gap)
+        if isinstance(gap, bool) or not isinstance(gap, (int, float)) or not 0 <= gap <= 1:
+            issues.append("matching_rules.minimum_score_gap must be a number in [0, 1]")
+        else:
+            rules.minimum_score_gap = float(gap)
 
         attempts = raw_rules.get("max_match_attempts", 3)
         if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:

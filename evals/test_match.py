@@ -221,8 +221,8 @@ def test_write_back_marks_invoice_and_creates_exception(tmp_path):
     summary = report["summary"]
     assert summary["matched"] == 5
     assert summary["unmatched"] == 1
-    assert summary["leftovers"] == 1
-    assert summary["exceptions"] == 2
+    assert summary["leftovers"] == 2
+    assert summary["exceptions"] == 3
     assert summary["duplicates"] == 1
     assert summary["rejected"] == 1
     assert report["write_back"]["invoices_updated"] == 6
@@ -231,21 +231,21 @@ def test_write_back_marks_invoice_and_creates_exception(tmp_path):
     data = json.loads((tmp_path / "mock.json").read_text())
     invoices = {inv["invoice_number"]: inv for inv in data["invoices"]["bishop-lifting"]}
     assert invoices["BL-1001"]["status"] == "payment_applied"
-    assert invoices["BL-1001"]["balance_due"] == 0.0
+    assert invoices["BL-1001"]["balance_due"] == "0.00"
     # 8420.00 paid against 8400.00: the 20.00 difference is inside the 2% tolerance.
     assert invoices["BL-1002"]["status"] == "payment_applied"
-    assert invoices["BL-1002"]["balance_due"] == 0.0
+    assert invoices["BL-1002"]["balance_due"] == "0.00"
     # 2200.00 paid against 2210.00: invoice stays partly open.
     assert invoices["BL-1004"]["status"] == "partially_paid"
-    assert invoices["BL-1004"]["balance_due"] == 10.0
+    assert invoices["BL-1004"]["balance_due"] == "10.00"
     # 6000.00 covers BL-1007 (5000.00) and BL-1008 (330.00); the 670.00 leftover is an exception.
-    assert invoices["BL-1007"]["status"] == "payment_applied" and invoices["BL-1007"]["balance_due"] == 0.0
-    assert invoices["BL-1008"]["status"] == "payment_applied" and invoices["BL-1008"]["balance_due"] == 0.0
-    assert len(data["exceptions"]) == 2
+    assert invoices["BL-1007"]["status"] == "payment_applied" and invoices["BL-1007"]["balance_due"] == "0.00"
+    assert invoices["BL-1008"]["status"] == "payment_applied" and invoices["BL-1008"]["balance_due"] == "0.00"
+    assert len(data["exceptions"]) == 3
     by_invoice = {exc["payload"]["invoice_number"]: exc["payload"] for exc in data["exceptions"]}
     assert "BL-9999" in by_invoice
     leftover_exc = [exc["payload"] for exc in data["exceptions"] if exc["payload"].get("kind") == "leftover"]
-    assert len(leftover_exc) == 1 and leftover_exc[0]["amount_usd"] == 670.0
+    assert sorted(float(e["amount_usd"]) for e in leftover_exc) == [20, 670]
 
     # Second reconcile is idempotent: nothing new to write back.
     again = reconcile(cfg, env, "customer-a", write_back=True, logger=LOGGER)
@@ -277,20 +277,20 @@ def test_multi_invoice_allocation_and_tolerance():
 
     # Notes only, short payment: partial amount on the second invoice, no leftover.
     result = MatchingEngine(cfg, _multi_invoices()).match({
-        "amount_usd": 6500.0, "payer_name": "Bishop Lifting",
+        "amount_usd": 6500.0, "payer_name": "Bishop Lifting Products",
         "invoice_number": "", "notes": "Per remittance: BL-2001 and BL-2003",
     })
     assert result.strategy == "multi_invoice"
     assert [(a.invoice_number, a.amount_applied) for a in result.allocations] == [("BL-2001", 5000.0), ("BL-2003", 1500.0)]
     assert result.leftover == 0.0
 
-    # Overpayment inside tolerance (2% of 8000 = 160): written off, no leftover.
+    # Overpayment inside tolerance (2% of 8000 = 160): still accounted for.
     result = MatchingEngine(cfg, _multi_invoices()).match({
         "amount_usd": 8150.0, "payer_name": "Bishop Lifting Products",
         "invoice_number": "BL-2001;BL-2002", "notes": "",
     })
-    assert result.matched and result.leftover == 0.0
-    assert "within 2.0% tolerance" in result.detail
+    assert result.matched and result.leftover == 150.0
+    assert "150.00 leftover" in result.detail
 
     # Payment covers only the first referenced invoice: the second open invoice
     # must not count toward total_due or difference.
@@ -347,12 +347,12 @@ def test_multi_invoice_write_back_and_leftover_routing(tmp_path):
     assert report["write_back"]["invoices_updated"] == 2
     data = json.loads((tmp_path / "mock_a.json").read_text())
     invoices = {inv["invoice_number"]: inv for inv in data["invoices"]["bishop-lifting"]}
-    assert invoices["BL-1007"]["status"] == "payment_applied" and invoices["BL-1007"]["balance_due"] == 0.0
-    assert invoices["BL-1008"]["status"] == "payment_applied" and invoices["BL-1008"]["balance_due"] == 0.0
+    assert invoices["BL-1007"]["status"] == "payment_applied" and invoices["BL-1007"]["balance_due"] == "0.00"
+    assert invoices["BL-1008"]["status"] == "payment_applied" and invoices["BL-1008"]["balance_due"] == "0.00"
     assert len(data["applications"]) == 2
     assert len(data["exceptions"]) == 1
     exc_payload = data["exceptions"][0]["payload"]
-    assert exc_payload["kind"] == "leftover" and exc_payload["amount_usd"] == 670.0
+    assert exc_payload["kind"] == "leftover" and exc_payload["amount_usd"] == "670.00"
 
     # Write-back and exception creation stay idempotent on a second run.
     again = reconcile(cfg, env, "customer-a", write_back=True, logger=LOGGER, store=store, erp=erp, files=[])
@@ -431,9 +431,9 @@ def test_leftover_dlq_retry_recovers_and_close_closes(tmp_path):
     assert report["write_back"]["invoices_updated"] == 3  # BL-1007, BL-1008, and the recovered BL-2001
     mock = json.loads((tmp_path / "mock.json").read_text())
     invoices = {inv["invoice_number"]: inv for inv in mock["invoices"]["bishop-lifting"]}
-    assert invoices["BL-2001"]["status"] == "payment_applied" and invoices["BL-2001"]["balance_due"] == 0.0
+    assert invoices["BL-2001"]["status"] == "payment_applied" and invoices["BL-2001"]["balance_due"] == "0.00"
     apps = {a["invoice_number"]: a for a in mock["applications"]}
-    assert apps["BL-2001"]["amount_applied"] == 670.0
+    assert apps["BL-2001"]["amount_applied"] == "670.00"
     assert apps["BL-2001"]["payment_id"] == recovered["payment_id"]
     leftover_row = store.get_dlq(cfg.customer_id)[0]
     assert leftover_row["status"] == "recovered" and "BL-2001" in leftover_row["resolution"]

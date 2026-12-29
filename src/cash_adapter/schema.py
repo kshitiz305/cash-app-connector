@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
-INTERNAL_FIELDS = ("paid_at", "amount_usd", "payer_name", "invoice_number", "payment_method", "notes")
+INTERNAL_FIELDS = ("paid_at", "amount_usd", "payer_name", "invoice_number", "payment_method", "notes", "currency", "transaction_id")
 # Mappings that must exist in every customer config.
 REQUIRED_MAPPINGS = ("paid_at", "amount_usd", "payer_name", "invoice_number")
 # Fields that must hold a value in every ingested record.
@@ -68,25 +69,40 @@ def parse_date(value: Any) -> Optional[str]:
     return None
 
 
-def parse_amount(value: Any) -> Optional[Decimal]:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float, Decimal)):
-        amount = Decimal(str(value))
-    else:
-        text = str(value).strip().replace("$", "").replace(",", "").replace(" ", "")
-        negative = text.startswith("(") and text.endswith(")")
-        if negative:
-            text = text[1:-1]
-        if text == "":
-            return None
+@dataclass(frozen=True)
+class Money:
+    amount: Decimal
+    currency: str = "USD"
+
+    def __post_init__(self):
+        scale = {"USD": 2, "EUR": 2, "INR": 2, "JPY": 0, "KWD": 3}.get(self.currency)
+        if scale is None or not self.amount.is_finite():
+            raise ValueError("Invalid amount or unsupported currency")
         try:
-            amount = Decimal(text)
-        except InvalidOperation:
-            return None
-        if negative:
-            amount = -amount
-    return amount.quantize(Decimal("0.01"))
+            rounded = self.amount.quantize(Decimal(1).scaleb(-scale))
+        except InvalidOperation as exc:
+            raise ValueError("Amount out of range") from exc
+        if rounded != self.amount or abs(rounded.scaleb(scale)) > 2**63 - 1:
+            raise ValueError("Invalid currency precision or amount out of range")
+        object.__setattr__(self, "amount", rounded)
+
+    @property
+    def minor_units(self) -> int:
+        return int(self.amount.scaleb(-self.amount.as_tuple().exponent))
+
+
+def parse_amount(value: Any) -> Optional[Decimal]:
+    text = str(value).strip()
+    negative = text.startswith("(") and text.endswith(")")
+    if negative:
+        text = text[1:-1]
+    if not re.fullmatch(r"[-+]?\$?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", text):
+        return None
+    try:
+        number = Decimal(text.replace(",", "").replace("$", ""))
+        return Money(-abs(number) if negative else number).amount
+    except (ValueError, InvalidOperation):
+        return None
 
 
 def validate_record(mapped: dict) -> tuple[Optional[dict], list[str]]:
@@ -113,6 +129,8 @@ def validate_record(mapped: dict) -> tuple[Optional[dict], list[str]]:
         elif amount <= 0:
             errors.append(f"amount_usd must be greater than zero: {amount}")
 
+    if str(mapped.get("currency") or "USD").upper() != "USD":
+        errors.append("CURRENCY_MISMATCH: only USD payments supported")
     payer = mapped.get("payer_name")
     if _is_blank(payer):
         errors.append("payer_name is missing")
@@ -122,7 +140,9 @@ def validate_record(mapped: dict) -> tuple[Optional[dict], list[str]]:
 
     record = {
         "paid_at": paid_at,
-        "amount_usd": float(amount),
+        "amount_usd": amount,
+        "currency": "USD",
+        "transaction_id": str(mapped.get("transaction_id") or "").strip(),
         "payer_name": str(payer).strip(),
         "invoice_number": (mapped.get("invoice_number") or "").strip(),
         "payment_method": (mapped.get("payment_method") or "").strip(),
@@ -141,6 +161,9 @@ def make_payment_id(customer_id: str, record: dict) -> str:
     def norm(value: str) -> str:
         return re.sub(r"\s+", " ", (value or "").strip().lower())
 
+    if record.get("transaction_id"):
+        key = f"bank:{len(customer_id)}:{customer_id}:{record['transaction_id']}"
+        return "pay_" + hashlib.sha256(key.encode()).hexdigest()[:24]
     key = "|".join(
         [
             customer_id,

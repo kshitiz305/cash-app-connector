@@ -5,15 +5,18 @@ sftp_host: "{{SFTP_HOST}}"
 sftp_directory: "/inbound/payments/"
 file_pattern: "payment_*.csv"
 matching_rules:
+  payer_aliases:                    # full names; only valid with a reference
+    "BLP Holdings LLC": "Bishop Lifting Products"
   tolerance_pct: 2.0
   enabled_strategies:
     - exact_invoice_reference
     - fuzzy_customer_amount
     - remittance_notes_regex
   fuzzy_name_threshold: 0.85
+  minimum_score_gap: 0.05           # ties always require review
   max_match_attempts: 3
   allow_multi_invoice: true          # one payment can cover several referenced invoices
-  leftover_action: exception         # leftover above tolerance becomes an exception record
+  leftover_action: exception         # any leftover becomes an exception record
   remittance_patterns:
     - pattern: "(?i)\\b(BL-\\d{4})\\b"
       invoice_group: 1
@@ -21,6 +24,8 @@ matching_rules:
       invoice_group: 1
       invoice_prefix: "BL-"
 field_mappings:
+  currency: currency
+  transaction_id: transaction_id
   payment_date: paid_at
   amount: amount_usd
   customer_name: payer_name

@@ -73,7 +73,7 @@ def test_reconcile_records_metrics_and_write_back_failures(tmp_path):
         assert metrics["write_back_failures_total"] == 1
         assert metrics["open_dlq"] == 1
         assert metrics["last_run_at"] is not None
-        assert metrics["last_run_status"] == "ok"
+        assert metrics["last_run_status"] == "partial_failure"
 
         # The failed write-back is retried on the next run and succeeds.
         erp.fail_invoices = set()

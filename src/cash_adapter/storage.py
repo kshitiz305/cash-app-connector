@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,7 +31,7 @@ CREATE TABLE IF NOT EXISTS payments (
     customer_id TEXT NOT NULL,
     source_file TEXT,
     paid_at TEXT NOT NULL,
-    amount_usd REAL NOT NULL,
+    amount_usd_cents INTEGER NOT NULL CHECK(typeof(amount_usd_cents)='integer'),
     payer_name TEXT NOT NULL,
     invoice_number TEXT,
     payment_method TEXT,
@@ -81,8 +83,8 @@ CREATE TABLE IF NOT EXISTS matches (
     invoice_id TEXT,
     strategy TEXT NOT NULL,
     confidence REAL NOT NULL,
-    amount_applied REAL NOT NULL,
-    difference REAL NOT NULL,
+    amount_applied_cents INTEGER NOT NULL CHECK(typeof(amount_applied_cents)='integer'),
+    difference_cents INTEGER NOT NULL CHECK(typeof(difference_cents)='integer'),
     matched_at TEXT NOT NULL,
     PRIMARY KEY (payment_id, invoice_number)
 );
@@ -124,6 +126,17 @@ CREATE TABLE IF NOT EXISTS run_stats (
 """
 
 
+def _cents(value: Any) -> int:
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount != amount.quantize(Decimal("0.01")):
+        raise ValueError(f"Expected whole cents: {value}")
+    return int(amount * 100)
+
+
+def _dollars(cents: int) -> str:
+    return str(Decimal(cents).scaleb(-2))
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -140,36 +153,56 @@ class Storage:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("dollars", 1, _dollars)
         self._lock = threading.RLock()
         with self._lock:
-            self._conn.executescript(SCHEMA)
-            self._migrate_single_invoice_tables()
+            self._migrate_ledger()
             self._ensure_dlq_columns()
             self._ensure_exception_columns()
             self._ensure_writeback_columns()
             self._conn.commit()
 
-    def _migrate_single_invoice_tables(self) -> None:
-        """Rebuild matches/write_backs from older DBs that keyed only on payment_id."""
-        legacy = [
-            name
-            for name in ("matches", "write_backs")
-            if (row := self._conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
-            and "payment_id TEXT PRIMARY KEY" in row["sql"]
-        ]
-        if not legacy:
-            return
-        columns = {
-            "matches": "payment_id, customer_id, invoice_number, invoice_id, strategy, confidence, amount_applied, difference, matched_at",
-            "write_backs": "payment_id, customer_id, invoice_number, invoice_status, erp_ref, written_at",
-        }
-        for name in legacy:
-            self._conn.execute(f"ALTER TABLE {name} RENAME TO {name}_legacy")
-        self._conn.executescript(SCHEMA)
-        for name in legacy:
-            self._conn.execute(f"INSERT OR IGNORE INTO {name} ({columns[name]}) SELECT {columns[name]} FROM {name}_legacy")
-            self._conn.execute(f"DROP TABLE {name}_legacy")
-        self._conn.commit()
+    def _migrate_ledger(self) -> None:
+        """Upgrade both legacy key layouts and REAL dollars in one transaction.
+
+        Keep the source tables intact for audit. Derive each amount from its
+        own original value, never from the sum of (possibly partial) matches.
+        """
+        self._conn.create_function("cents", 1, _cents)
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            legacy = {}
+            for table in ("payments", "matches", "write_backs"):
+                info = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                keys = {r["name"] for r in info if r["pk"]}
+                names = [r["name"] for r in info]
+                money = {"amount_usd", "amount_applied", "difference"}.intersection(names)
+                if not info or (not money and (table == "payments" or "invoice_number" in keys)):
+                    continue
+                self._conn.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
+                if table == "payments":
+                    self._conn.execute("DROP INDEX IF EXISTS idx_payments_customer_status")
+                legacy[table] = (names, money)
+
+            # executescript commits implicitly, so execute the DDL individually.
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    self._conn.execute(statement)
+            for table, (names, money) in legacy.items():
+                columns = [r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")]
+                targets, values = [], []
+                for column in columns:
+                    source = column.removesuffix("_cents")
+                    if source in money:
+                        targets.append(column)
+                        values.append(f"cents({source})")
+                    elif column in names:
+                        targets.append(column)
+                        values.append(column)
+                self._conn.execute(
+                    f"INSERT INTO {table} ({', '.join(targets)}) "
+                    f"SELECT {', '.join(values)} FROM {table}_legacy"
+                )
 
     def _ensure_dlq_columns(self) -> None:
         columns = {
@@ -259,7 +292,7 @@ class Storage:
                 self._conn.commit()
                 return "duplicate"
             self._conn.execute(
-                """INSERT INTO payments (payment_id, customer_id, source_file, paid_at, amount_usd, payer_name,
+                """INSERT INTO payments (payment_id, customer_id, source_file, paid_at, amount_usd_cents, payer_name,
                        invoice_number, payment_method, notes, status, ingested_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?, ?)""",
                 (
@@ -267,7 +300,7 @@ class Storage:
                     customer_id,
                     source_file,
                     record["paid_at"],
-                    record["amount_usd"],
+                    _cents(record["amount_usd"]),
                     record["payer_name"],
                     record["invoice_number"],
                     record["payment_method"],
@@ -290,7 +323,11 @@ class Storage:
     def pending_payments(self, customer_id: str) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(
-                "SELECT * FROM payments WHERE customer_id=? AND status IN ('pending','unmatched') ORDER BY ingested_at, payment_id",
+                """SELECT p.*, dollars(amount_usd_cents) AS amount_usd FROM payments p
+                   WHERE customer_id=? AND status IN ('pending','unmatched')
+                     AND NOT EXISTS (SELECT 1 FROM unmatched_payments u WHERE u.customer_id=p.customer_id
+                                     AND u.payment_id=p.payment_id AND u.status='closed')
+                   ORDER BY ingested_at, payment_id""",
                 (customer_id,),
             ).fetchall()
 
@@ -301,8 +338,8 @@ class Storage:
         ]
         for allocation in allocations:
             self._conn.execute(
-                """INSERT OR REPLACE INTO matches (payment_id, customer_id, invoice_number, invoice_id, strategy,
-                       confidence, amount_applied, difference, matched_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO matches (payment_id, customer_id, invoice_number, invoice_id, strategy,
+                       confidence, amount_applied_cents, difference_cents, matched_at) VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     payment_id,
                     customer_id,
@@ -310,35 +347,55 @@ class Storage:
                     allocation.invoice_id,
                     result.strategy,
                     result.confidence,
-                    allocation.amount_applied,
-                    allocation.difference,
+                    _cents(allocation.amount_applied),
+                    _cents(allocation.difference),
                     now,
                 ),
             )
 
-    def mark_matched(self, customer_id: str, payment_id: str, result: Any) -> None:
+    @contextmanager
+    def _retry_transaction(self, customer_id: str, payment_id: str):
+        # Fence stale work fetched before an operator closed the entry.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self.dlq_status(customer_id, payment_id) == "closed":
+                raise ValueError(f"DLQ entry {payment_id} is closed; reopen it first")
+            yield
+
+    def mark_matched(
+        self, customer_id: str, payment_id: str, result: Any, *,
+        leftover_row: Optional[tuple[str, str, Optional[str], str, str]] = None,
+    ) -> None:
         now = utcnow()
-        with self._lock:
+        with self._retry_transaction(customer_id, payment_id):
             self._conn.execute(
-                "UPDATE payments SET status='matched', updated_at=? WHERE payment_id=?", (now, payment_id)
+                "UPDATE payments SET status='matched', updated_at=? WHERE payment_id=? AND customer_id=?",
+                (now, payment_id, customer_id),
             )
             self._insert_match_rows(customer_id, payment_id, result, now)
             self._conn.execute(
-                "UPDATE unmatched_payments SET status='recovered', updated_at=? WHERE payment_id=?",
-                (now, payment_id),
+                "UPDATE unmatched_payments SET status='recovered', updated_at=? WHERE payment_id=? AND customer_id=?",
+                (now, payment_id, customer_id),
             )
-            self._conn.commit()
+            if leftover_row is not None:
+                if leftover_row[:2] != (customer_id, f"{payment_id}:leftover"):
+                    raise ValueError("Residual does not belong to this payment")
+                self._insert_leftover(*leftover_row)
+
+    def _insert_leftover(self, customer_id: str, leftover_id: str, source_file: Optional[str], payload: str, reason: str) -> None:
+        now = utcnow()
+        self._conn.execute(
+            """INSERT INTO unmatched_payments (payment_id, customer_id, source_file, payload, reason, attempts, status, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (leftover_id, customer_id, source_file, payload, reason, 1, "open", now, now),
+        )
 
     def record_leftover(self, customer_id: str, leftover_id: str, source_file: Optional[str], payload: str, reason: str) -> None:
         """Put the unapplied part of a multi-invoice payment in the DLQ under its own key."""
-        now = utcnow()
-        with self._lock:
-            self._conn.execute(
-                """INSERT OR IGNORE INTO unmatched_payments (payment_id, customer_id, source_file, payload, reason, attempts, status, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (leftover_id, customer_id, source_file, payload, reason, 1, "open", now, now),
-            )
-            self._conn.commit()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self.dlq_status(customer_id, leftover_id) is None:
+                self._insert_leftover(customer_id, leftover_id, source_file, payload, reason)
 
     def mark_leftover_recovered(
         self, customer_id: str, leftover_id: str, source_payment_id: str, result: Any
@@ -346,7 +403,7 @@ class Storage:
         """Recover a leftover DLQ row: record the match under the original payment id."""
         now = utcnow()
         resolution = f"recovered: matched invoice {result.invoice_number} via {result.strategy}"
-        with self._lock:
+        with self._retry_transaction(customer_id, leftover_id):
             self._insert_match_rows(customer_id, source_payment_id, result, now)
             self._conn.execute(
                 "UPDATE payments SET updated_at=? WHERE payment_id=?", (now, source_payment_id)
@@ -355,7 +412,6 @@ class Storage:
                 "UPDATE unmatched_payments SET status='recovered', resolution=?, updated_at=? WHERE payment_id=? AND customer_id=?",
                 (resolution, now, leftover_id, customer_id),
             )
-            self._conn.commit()
 
     def retry_leftover_unmatched(
         self, customer_id: str, leftover_id: str, reason: str, max_attempts: int
@@ -363,7 +419,7 @@ class Storage:
         """Record a failed leftover retry. Returns (status, attempts)."""
         now = utcnow()
         max_attempts = max(1, int(max_attempts))
-        with self._lock:
+        with self._retry_transaction(customer_id, leftover_id):
             row = self._conn.execute(
                 "SELECT status, attempts FROM unmatched_payments WHERE payment_id=? AND customer_id=?",
                 (leftover_id, customer_id),
@@ -376,14 +432,14 @@ class Storage:
                 "UPDATE unmatched_payments SET reason=?, attempts=?, status=?, updated_at=? WHERE payment_id=? AND customer_id=?",
                 (reason, attempts, status, now, leftover_id, customer_id),
             )
-            self._conn.commit()
             return status, attempts
 
     def close_dlq(self, customer_id: str, payment_id: str, note: Optional[str] = None) -> dict:
         """Manually close an open or dead-letter DLQ row after operator review."""
         now = utcnow()
         resolution = (note or "").strip() or "closed by operator"
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM unmatched_payments WHERE payment_id=? AND customer_id=?",
                 (payment_id, customer_id),
@@ -398,7 +454,6 @@ class Storage:
                 "UPDATE unmatched_payments SET status='closed', resolution=?, updated_at=? WHERE payment_id=? AND customer_id=?",
                 (resolution, now, payment_id, customer_id),
             )
-            self._conn.commit()
             return {
                 "payment_id": payment_id,
                 "status": "closed",
@@ -406,6 +461,23 @@ class Storage:
                 "resolution": resolution,
                 "reason": row["reason"],
             }
+
+    def reopen_dlq(self, customer_id: str, payment_id: str, note: Optional[str] = None) -> dict:
+        """Explicitly resume a closed payment or leftover without resetting attempts."""
+        resolution = (note or "").strip() or "reopened by operator"
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                """UPDATE unmatched_payments SET status='open', resolution=?, updated_at=?
+                   WHERE customer_id=? AND payment_id=? AND status='closed'""",
+                (resolution, utcnow(), customer_id, payment_id),
+            )
+            if not changed.rowcount:
+                raise ValueError(f"DLQ entry not found or not closed: {payment_id}")
+            row = self._conn.execute(
+                "SELECT payment_id, status, attempts, resolution, reason FROM unmatched_payments "
+                "WHERE customer_id=? AND payment_id=?", (customer_id, payment_id),
+            ).fetchone()
+            return dict(row)
 
     def mark_unmatched(
         self,
@@ -419,7 +491,7 @@ class Storage:
         """Record a failed match in the DLQ. Returns (status, attempts); status is 'open' or 'dead_letter'."""
         now = utcnow()
         max_attempts = max(1, int(max_attempts))
-        with self._lock:
+        with self._retry_transaction(customer_id, payment_id):
             self._conn.execute(
                 "UPDATE payments SET status='unmatched', updated_at=? WHERE payment_id=?", (now, payment_id)
             )
@@ -442,7 +514,6 @@ class Storage:
                     "UPDATE unmatched_payments SET reason=?, attempts=?, status=?, updated_at=? WHERE payment_id=?",
                     (reason, attempts, status, now, payment_id),
                 )
-            self._conn.commit()
             return status, attempts
 
     def get_dlq(self, customer_id: str) -> list[sqlite3.Row]:
@@ -464,17 +535,20 @@ class Storage:
         entries: list[dict] = []
         for row in self.dlq_by_status(customer_id, statuses):
             try:
-                payload = json.loads(row["payload"])
+                payload = json.loads(row["payload"], parse_float=Decimal)
             except (ValueError, TypeError):
                 payload = {}
             if not isinstance(payload, dict):
                 payload = {}
-            amount = payload.get("amount_usd")
+            try:
+                amount = _dollars(_cents(payload.get("amount_usd")))
+            except (InvalidOperation, ValueError):
+                amount = None
             entries.append({
                 "payment_id": row["payment_id"],
                 "status": row["status"],
                 "attempts": row["attempts"],
-                "amount_usd": float(amount) if isinstance(amount, (int, float)) else None,
+                "amount_usd": amount,
                 "payer_name": payload.get("payer_name"),
                 "paid_at": payload.get("paid_at"),
                 "invoice_number": payload.get("invoice_number"),
@@ -488,13 +562,27 @@ class Storage:
         return entries
 
     # ------------------------------------------------------------ matches
+    def reserved_amounts(self, customer_id: str) -> dict[str, Decimal]:
+        """All unposted allocations, including live, expired and released claims."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT m.invoice_number, SUM(m.amount_applied_cents) AS reserved
+                   FROM matches m LEFT JOIN write_backs w
+                     ON w.customer_id=m.customer_id AND w.payment_id=m.payment_id
+                     AND w.invoice_number=m.invoice_number AND w.status='applied'
+                   WHERE m.customer_id=? AND w.payment_id IS NULL GROUP BY m.invoice_number""",
+                (customer_id,),
+            )
+            return {row["invoice_number"]: Decimal(row["reserved"]).scaleb(-2) for row in rows}
+
     def matched_pending_writeback(self, customer_id: str) -> list[sqlite3.Row]:
         """Matches with no applied write-back and no live pending claim."""
         with self._lock:
             return self._conn.execute(
-                """SELECT m.*, p.paid_at FROM matches m
+                """SELECT m.*, dollars(m.amount_applied_cents) AS amount_applied,
+                          dollars(m.difference_cents) AS difference, p.paid_at FROM matches m
                    JOIN payments p ON p.payment_id = m.payment_id
-                   LEFT JOIN write_backs w ON w.payment_id = m.payment_id AND w.invoice_number = m.invoice_number
+                   LEFT JOIN write_backs w ON w.customer_id = m.customer_id AND w.payment_id = m.payment_id AND w.invoice_number = m.invoice_number
                    WHERE m.customer_id=?
                      AND (w.payment_id IS NULL OR (w.status='pending' AND (w.claimed_at IS NULL OR w.claimed_at < ?)))
                    ORDER BY m.matched_at, m.payment_id, m.invoice_number""",
@@ -598,7 +686,11 @@ class Storage:
     def payment_has_writeback(self, customer_id: str, payment_id: str) -> bool:
         with self._lock:
             row = self._conn.execute(
-                "SELECT 1 FROM write_backs WHERE customer_id=? AND payment_id=? AND status='applied' LIMIT 1",
+                """SELECT 1 FROM matches m LEFT JOIN write_backs w
+                     ON w.customer_id=m.customer_id AND w.payment_id=m.payment_id
+                     AND w.invoice_number=m.invoice_number AND w.status='applied'
+                   WHERE m.customer_id=? AND m.payment_id=?
+                   GROUP BY m.payment_id HAVING COUNT(*)=COUNT(w.payment_id)""",
                 (customer_id, payment_id),
             ).fetchone()
             return row is not None

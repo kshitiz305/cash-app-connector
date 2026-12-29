@@ -11,6 +11,7 @@ import json
 import os
 import threading
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,6 +22,21 @@ DEFAULT_SEED_PATH = Path(__file__).resolve().parent / "data.json"
 
 class MockNetSuiteError(Exception):
     """The mock ERP rejected a request."""
+
+
+class InvalidPayment(MockNetSuiteError):
+    """Invalid monetary amount or insufficient balance."""
+
+
+def exact_money(value: Any, *, positive: bool = False) -> Decimal:
+    try:
+        amount = Decimal(str(value))
+        cents = amount.quantize(Decimal("0.01"))
+    except InvalidOperation:
+        raise InvalidPayment("Invalid monetary amount") from None
+    if not amount.is_finite() or amount != cents or (positive and amount <= 0):
+        raise InvalidPayment("Expected finite, cent-exact amount" + (" greater than zero" if positive else ""))
+    return cents
 
 
 def _utcnow() -> str:
@@ -47,19 +63,26 @@ class MockNetSuiteClient:
         invoice.setdefault("customer_name", "")
         invoice.setdefault("currency", "USD")
         invoice.setdefault("status", "open")
-        invoice["balance_due"] = round(float(invoice.get("balance_due", 0.0)), 2)
+        invoice["balance_due"] = str(exact_money(invoice["balance_due"]))
         return invoice
 
     def _load(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
         if self.state_path.is_file():
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            data = json.loads(self.state_path.read_text(encoding="utf-8"), parse_float=Decimal)
         data.setdefault("invoices", {})
         data.setdefault("applications", [])
         data.setdefault("exceptions", [])
+        for invoices in data["invoices"].values():
+            for invoice in invoices:
+                self._normalise(invoice)
+        for application in data["applications"]:
+            for key in ("amount_applied", "balance_due"):
+                if key in application:
+                    application[key] = str(exact_money(application[key]))
         seeded = False
         if self.seed_path.is_file():
-            seed = json.loads(self.seed_path.read_text(encoding="utf-8"))
+            seed = json.loads(self.seed_path.read_text(encoding="utf-8"), parse_float=Decimal)
             for customer_id, invoices in (seed.get("invoices") or {}).items():
                 if customer_id in data["invoices"]:
                     continue
@@ -73,7 +96,7 @@ class MockNetSuiteClient:
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(self._data, indent=2, default=str, allow_nan=False), encoding="utf-8")
         tmp.replace(self.state_path)
 
     # -------------------------------------------------------------- reads
@@ -83,11 +106,11 @@ class MockNetSuiteClient:
                 "invoice_id": invoice.get("invoice_id"),
                 "invoice_number": invoice.get("invoice_number"),
                 "customer_name": invoice.get("customer_name", ""),
-                "balance_due": float(invoice.get("balance_due", 0.0)),
+                "balance_due": exact_money(invoice["balance_due"]),
                 "currency": invoice.get("currency", "USD"),
             }
             for invoice in self._data["invoices"].get(customer_id, [])
-            if float(invoice.get("balance_due", 0.0)) > 0
+            if exact_money(invoice["balance_due"]) > 0
         ]
 
     def list_applications(self, customer_id: str) -> list[dict]:
@@ -102,13 +125,14 @@ class MockNetSuiteClient:
         customer_id: str,
         payment_id: str,
         invoice_number: str,
-        amount: float,
+        amount: Decimal,
         paid_at: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> dict:
         """Apply a payment to one invoice. A retry with the same key or the
         same payment/invoice pair returns the original application."""
         with self._lock:
+            amount = exact_money(amount, positive=True)
             invoice_upper = str(invoice_number).upper()
             for existing in self._data["applications"]:
                 same_pair = (
@@ -122,6 +146,8 @@ class MockNetSuiteClient:
                     and existing.get("idempotency_key") == idempotency_key
                 )
                 if same_pair or same_key:
+                    if not same_pair or exact_money(existing["amount_applied"]) != amount:
+                        raise InvalidPayment("Conflicting payment replay")
                     return dict(existing)
             invoice = None
             for candidate in self._data["invoices"].get(customer_id, []):
@@ -130,16 +156,18 @@ class MockNetSuiteClient:
                     break
             if invoice is None:
                 raise MockNetSuiteError(f"invoice {invoice_number!r} not found for customer {customer_id!r}")
-            amount = round(float(amount), 2)
-            invoice["balance_due"] = round(max(0.0, float(invoice["balance_due"]) - amount), 2)
-            invoice["status"] = "payment_applied" if invoice["balance_due"] <= 0.005 else "partially_paid"
+            balance = exact_money(invoice["balance_due"])
+            if amount > balance:
+                raise InvalidPayment("Payment exceeds invoice balance")
+            invoice["balance_due"] = str(balance - amount)
+            invoice["status"] = "payment_applied" if balance == amount else "partially_paid"
             application = {
                 "application_id": f"APP-{len(self._data['applications']) + 1:05d}",
                 "payment_id": payment_id,
                 "customer_id": customer_id,
                 "invoice_id": invoice["invoice_id"],
                 "invoice_number": invoice["invoice_number"],
-                "amount_applied": amount,
+                "amount_applied": str(amount),
                 "paid_at": paid_at,
                 "invoice_status": invoice["status"],
                 "balance_due": invoice["balance_due"],

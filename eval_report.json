@@ -3,9 +3,15 @@
   "customer_id": "bishop-lifting",
   "config": "customer-a",
   "erp_type": "netsuite",
-  "generated_at": "2026-12-27T12:27:48Z",
+  "generated_at": "2026-12-29T07:08:12Z",
   "passed": true,
   "gates": [
+    {
+      "name": "financial_accuracy",
+      "threshold": 1,
+      "actual": 1.0,
+      "pass": true
+    },
     {
       "name": "schema_validity",
       "threshold": 1.0,
@@ -58,123 +64,176 @@
       {
         "case_id": "E1",
         "labelled": true,
+        "allocations": {
+          "BL-1001": "12500.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1001",
         "predicted": "BL-1001",
         "strategy": "exact_invoice_reference",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E2",
         "labelled": true,
+        "allocations": {
+          "BL-1002": "8400.00"
+        },
+        "unapplied": "5.00",
         "expected": "BL-1002",
         "predicted": "BL-1002",
         "strategy": "fuzzy_customer_amount",
         "confidence": 0.9896,
-        "leftover": 0.0,
+        "leftover": "5.00",
         "correct": true
       },
       {
         "case_id": "E3",
         "labelled": true,
+        "allocations": {
+          "BL-1003": "4300.50"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1003",
         "predicted": "BL-1003",
         "strategy": "fuzzy_customer_amount",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E4",
         "labelled": true,
+        "allocations": {
+          "BL-1006": "1500.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1006",
         "predicted": "BL-1006",
         "strategy": "remittance_notes_regex",
-        "confidence": 0.95,
-        "leftover": 0.0,
+        "confidence": 1.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E5",
         "labelled": true,
+        "allocations": {
+          "BL-1005": "9750.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1005",
         "predicted": "BL-1005",
-        "strategy": "fuzzy_customer_amount",
+        "strategy": "remittance_notes_regex",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E6",
         "labelled": true,
+        "allocations": {},
+        "unapplied": "999.00",
         "expected": null,
         "predicted": null,
         "strategy": null,
         "confidence": 0.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E7",
         "labelled": true,
+        "allocations": {},
+        "unapplied": "2000.00",
         "expected": null,
         "predicted": null,
         "strategy": null,
         "confidence": 0.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E8",
         "labelled": true,
+        "allocations": {
+          "BL-1004": "2210.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1004",
         "predicted": "BL-1004",
         "strategy": "fuzzy_customer_amount",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E9",
         "labelled": true,
+        "allocations": {
+          "BL-1007": "5000.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1007",
         "predicted": "BL-1007",
         "strategy": "exact_invoice_reference",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E10",
         "labelled": true,
+        "allocations": {
+          "BL-1008": "330.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1008",
         "predicted": "BL-1008",
         "strategy": "exact_invoice_reference",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E11",
         "labelled": true,
+        "allocations": {
+          "BL-1009": "4100.00",
+          "BL-1010": "2750.00"
+        },
+        "unapplied": "0.00",
         "expected": "BL-1009, BL-1010",
         "predicted": "BL-1009, BL-1010",
         "strategy": "multi_invoice",
         "confidence": 1.0,
-        "leftover": 0.0,
+        "leftover": "0.00",
         "correct": true
       },
       {
         "case_id": "E12",
         "labelled": true,
+        "allocations": {
+          "BL-1011": "1200.00",
+          "BL-1012": "900.00"
+        },
+        "unapplied": "400.00",
         "expected": "BL-1011, BL-1012",
         "predicted": "BL-1011, BL-1012",
         "strategy": "multi_invoice",
-        "confidence": 0.9,
-        "leftover": 400.0,
+        "confidence": 1.0,
+        "leftover": "400.00",
         "correct": true
       }
     ]
+  },
+  "financial": {
+    "allocation_accuracy": 1.0,
+    "unapplied_accuracy": 1.0,
+    "conservation_violations": 0,
+    "false_match_rate": 0.0,
+    "complete_labels": true
   }
 }

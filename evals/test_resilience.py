@@ -109,7 +109,7 @@ def test_src_adapter_ingest_shares_root_cli_and_database(tmp_path):
     matched = _last_json(match.stdout)["summary"]
     assert matched["matched"] == 5
     assert matched["unmatched"] == 1
-    assert matched["leftovers"] == 1
+    assert matched["leftovers"] == 2
 
     # The same file is skipped by content hash on the next ingest.
     again = _run(ROOT / "adapter.py", env, "ingest", "--customer", "customer-a")
@@ -128,7 +128,7 @@ def test_src_adapter_match_and_reconcile_use_root_database(tmp_path):
     match = _run(src_cli, env, "match", "--customer", "customer-a")
     assert match.returncode == 0, match.stderr
     matched = _last_json(match.stdout)["summary"]
-    assert matched["matched"] == 5 and matched["unmatched"] == 1 and matched["leftovers"] == 1
+    assert matched["matched"] == 5 and matched["unmatched"] == 1 and matched["leftovers"] == 2
 
     reconcile = _run(src_cli, env, "reconcile", "--customer", "customer-a", "--write-back")
     assert reconcile.returncode == 0, reconcile.stderr
@@ -170,7 +170,7 @@ def test_root_ingest_writes_raw_payments_to_customer_db(tmp_path):
     # 7 valid rows from the 8-row file: 6 unique payments plus 1 duplicate. Row 7 is rejected.
     assert len(rows) == 7
     assert rows[0] == (
-        "2026-12-18", 12500.0, "Bishop Lifting Products", "BL-1001",
+        "2026-12-18", "12500.00", "Bishop Lifting Products", "BL-1001",
         "Payment for BL-1001", "ACH", "payment_2026-12-20.csv", 2,
     )
     assert sorted(row[7] for row in rows) == [2, 3, 4, 5, 6, 8, 9]
@@ -193,20 +193,20 @@ def test_list_dlq_cli_shows_open_dead_letter_rows_and_skips_closed(tmp_path):
     listing = _run(cli, env, "list-dlq", "--customer", "customer-a")
     assert listing.returncode == 0, listing.stderr
     payload = _last_json(listing.stdout)
-    assert payload["command"] == "list-dlq" and payload["count"] == 2
-    rows = {row["amount_usd"]: row for row in payload["rows"]}
-    assert set(rows) == {777.77, 670.0}
+    assert payload["command"] == "list-dlq" and payload["count"] == 3
+    rows = {float(row["amount_usd"]): row for row in payload["rows"]}
+    assert set(rows) == {777.77, 670.0, 20.0}
     assert all(row["status"] == "open" and row["attempts"] == 1 for row in rows.values())
     assert all(row["reason"] for row in rows.values())
     assert rows[670.0]["kind"] == "leftover" and rows[670.0]["action"] == "exception"
     assert rows[777.77]["payer_name"] == "Unknown Payer"
     assert rows[777.77]["invoice_number"] == "BL-9999"
 
-    # Two more match runs reach max_match_attempts and mark both rows dead_letter.
+    # Two more match runs reach max_match_attempts and mark all rows dead_letter.
     assert _run(cli, env, "match", "--customer", "customer-a").returncode == 0
     assert _run(cli, env, "match", "--customer", "customer-a").returncode == 0
     payload = _last_json(_run(cli, env, "list-dlq", "--customer", "customer-a").stdout)
-    assert payload["count"] == 2
+    assert payload["count"] == 3
     assert all(row["status"] == "dead_letter" and row["attempts"] == 3 for row in payload["rows"])
 
     # Closed rows are no longer listed.
@@ -214,7 +214,7 @@ def test_list_dlq_cli_shows_open_dead_letter_rows_and_skips_closed(tmp_path):
     close = _run(cli, env, "close-dlq", "--customer", "customer-a", "--payment-id", target, "--note", "written off")
     assert close.returncode == 0, close.stderr
     payload = _last_json(_run(cli, env, "list-dlq", "--customer", "customer-a").stdout)
-    assert payload["count"] == 1 and payload["rows"][0]["payment_id"] != target
+    assert payload["count"] == 2 and all(x["payment_id"] != target for x in payload["rows"])
 
 
 def test_list_dlq_cli_handles_unreadable_payload(tmp_path):
@@ -296,7 +296,8 @@ def test_erp_client_falls_back_to_mock_without_credentials():
     cfg = cfg_for("customer-a")
     assert isinstance(build_erp_client(cfg, {}), MockNetSuiteClient)
     partial = {"NETSUITE_MODE": "auto", "NETSUITE_BASE_URL": "https://ns.example.test", "NETSUITE_CLIENT_ID": "id"}
-    assert isinstance(build_erp_client(cfg, partial), MockNetSuiteClient)
+    with pytest.raises(ERPError):
+        build_erp_client(cfg, partial)
     full = {
         "NETSUITE_MODE": "auto",
         "NETSUITE_BASE_URL": "https://ns.example.test",
@@ -375,7 +376,8 @@ def test_reconcile_dry_run_plans_erp_writes_without_changing_state(tmp_path):
     assert planned["invoice_write_backs"][0]["amount_usd"] == 12500.0
     assert planned["invoice_write_backs"][0]["payment_id"].startswith("pay_")
     assert len(planned["exceptions_to_create"]) == 1
-    assert planned["exceptions_to_create"][0]["amount_usd"] == 777.77
+    from decimal import Decimal
+    assert planned["exceptions_to_create"][0]["amount_usd"] == Decimal("777.77")
     assert planned["exceptions_to_create"][0]["invoice_number"] == "BL-9999"
     assert planned["exceptions_to_resolve"] == []
 
@@ -466,9 +468,9 @@ def test_cli_reconcile_dry_run_shows_plan_and_changes_nothing(tmp_path):
     assert payload["write_back"]["dry_run"] is True
     assert payload["write_back"]["invoices_updated"] == 0
     assert payload["write_back"]["would_update_invoices"] == 6
-    assert payload["write_back"]["would_create_exceptions"] == 2
+    assert payload["write_back"]["would_create_exceptions"] == 3
     assert len(payload["planned"]["invoice_write_backs"]) == 6
-    assert len(payload["planned"]["exceptions_to_create"]) == 2
+    assert len(payload["planned"]["exceptions_to_create"]) == 3
     assert payload["summary"]["matched"] == 5 and payload["summary"]["unmatched"] == 1
     assert not Path(env["DB_PATH"]).exists()
     dry_report = Path(payload["report_path"])
@@ -1245,8 +1247,8 @@ def test_mock_apply_payment_is_idempotent_for_retry_and_parallel_call(tmp_path):
     for payment_id in ("pay_retry", "pay_parallel"):
         assert len([app for app in data["applications"] if app["payment_id"] == payment_id]) == 1
     invoices = {inv["invoice_number"]: inv for inv in data["invoices"]["bishop-lifting"]}
-    assert invoices["BL-1001"]["balance_due"] == 0.0
-    assert invoices["BL-1003"]["balance_due"] == 0.0
+    assert invoices["BL-1001"]["balance_due"] == "0.00"
+    assert invoices["BL-1003"]["balance_due"] == "0.00"
 
 
 def test_writeback_claim_blocks_parallel_worker_and_releases_on_failure(tmp_path):
@@ -1316,5 +1318,5 @@ def test_writeback_retry_after_lost_response_does_not_apply_twice(tmp_path):
     data = json.loads((tmp_path / "mock.json").read_text())
     assert len([app for app in data["applications"] if app["invoice_number"] == "BL-1001"]) == 1
     invoice = next(inv for inv in data["invoices"]["bishop-lifting"] if inv["invoice_number"] == "BL-1001")
-    assert invoice["balance_due"] == 0.0
+    assert invoice["balance_due"] == "0.00"
     assert store.counts("bishop-lifting")["write_backs_total"] == 1

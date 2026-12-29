@@ -19,7 +19,11 @@ import argparse
 import json
 import os
 import sys
+from functools import partial
+
 from pathlib import Path
+
+encode = partial(json.dumps, default=str)
 
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
@@ -69,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--customer", required=True, help="config file stem (customer-a) or customer_id (bishop-lifting)")
         p.add_argument("--config-dir", default=os.environ.get("CONFIG_DIR", str(ROOT / "config")), help="directory with per-customer YAML files")
 
-    for name in ("ingest", "match", "reconcile", "eval", "config-validate", "daemon", "list-dlq", "close-dlq"):
+    for name in ("ingest", "match", "reconcile", "eval", "config-validate", "daemon", "list-dlq", "close-dlq", "reopen-dlq"):
         p = sub.add_parser(name)
         add_common(p)
         if name == "reconcile":
@@ -83,7 +87,10 @@ def main(argv: list[str] | None = None) -> int:
             run_group = p.add_mutually_exclusive_group()
             run_group.add_argument("--run-now", dest="run_now", action="store_true", default=True, help="run reconciliation at start (default)")
             run_group.add_argument("--no-run-now", dest="run_now", action="store_false", help="wait for the first scheduled run instead of running at start")
-            p.add_argument("--no-write-back", action="store_true", help="run reconciliation without ERP write-back")
+            posting = p.add_mutually_exclusive_group()
+            posting.add_argument("--write-back", action="store_true", help="explicitly enable ERP writes")
+            posting.add_argument("--no-write-back", dest="write_back", action="store_false")
+            p.set_defaults(write_back=False)
         if name == "list-dlq":
             p.add_argument(
                 "--status",
@@ -91,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
                 default=None,
                 help="show only rows with this status (default: open and dead_letter)",
             )
-        if name == "close-dlq":
+        if name in ("close-dlq", "reopen-dlq"):
             p.add_argument("--payment-id", action="append", required=True, help="DLQ payment_id to close after review; repeat the flag for several rows")
             p.add_argument("--note", default=None, help="short review note stored as the resolution")
 
@@ -104,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config_path = find_config_path(args.config_dir, args.customer)
     except ConfigError as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        print(encode({"error": str(exc)}), file=sys.stderr)
         return 2
 
     if args.command == "config-validate":
@@ -117,14 +124,14 @@ def main(argv: list[str] | None = None) -> int:
         if cfg is not None:
             result.update(_customer(cfg, config_path.stem))
         # Single-line JSON result so stdout stays a clean JSON-lines stream next to the logs.
-        print(json.dumps(result))
+        print(encode(result))
         logger.info("config validated", extra={"event": "config.validate", "config_file": str(config_path), "valid": result["valid"], "issues": issues})
         return 0 if result["valid"] else 2
 
     try:
         cfg = load_config(config_path, env)
     except ConfigError as exc:
-        print(json.dumps({"error": str(exc), "issues": exc.issues}, indent=2), file=sys.stderr)
+        print(encode({"error": str(exc), "issues": exc.issues}, indent=2), file=sys.stderr)
         logger.error("config invalid", extra={"event": "config.invalid", "config_file": str(config_path), "issues": exc.issues})
         return 2
     config_name = config_path.stem
@@ -136,14 +143,14 @@ def main(argv: list[str] | None = None) -> int:
             store = Storage(db_path)
             files = fetch_files(cfg, env)
             summary = ingest_files(cfg, store, files, logger, raw_db_path=raw_db_path)
-            print(json.dumps({"command": "ingest", **_customer(cfg, config_name), "raw_payments_db": str(raw_db_path), "summary": summary}))
+            print(encode({"command": "ingest", **_customer(cfg, config_name), "raw_payments_db": str(raw_db_path), "summary": summary}))
             return 0
 
         if args.command == "match":
             store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
             erp = build_erp_client(cfg, env, logger)
             summary = match_payments(cfg, store, erp, logger)
-            print(json.dumps({"command": "match", **_customer(cfg, config_name), "summary": summary}))
+            print(encode({"command": "match", **_customer(cfg, config_name), "summary": summary}))
             return 0
 
         if args.command == "reconcile":
@@ -153,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=bool(args.dry_run),
                 logger=logger,
             )
-            print(json.dumps({
+            print(encode({
                 "command": "reconcile",
                 **_customer(cfg, config_name),
                 "dry_run": report["dry_run"],
@@ -170,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
             statuses = (args.status,) if args.status else ("open", "dead_letter")
             rows = store.dlq_entries(cfg.customer_id, statuses)
-            print(json.dumps({
+            print(encode({
                 "command": "list-dlq",
                 **_customer(cfg, config_name),
                 "status": args.status or "all",
@@ -179,25 +186,28 @@ def main(argv: list[str] | None = None) -> int:
             }))
             return 0
 
-        if args.command == "close-dlq":
+        if args.command in ("close-dlq", "reopen-dlq"):
             store = Storage(env.get("DB_PATH", "data/adapter.sqlite"))
             closed: list[dict] = []
             failed: list[dict] = []
             for payment_id in args.payment_id:
                 try:
-                    closed.append(store.close_dlq(cfg.customer_id, payment_id, args.note))
+                    from cash_adapter.pipeline import ledger_lock
+                    with ledger_lock(store.path):
+                        transition = store.close_dlq if args.command == "close-dlq" else store.reopen_dlq
+                        closed.append(transition(cfg.customer_id, payment_id, args.note))
                 except ValueError as exc:
                     failed.append({"payment_id": payment_id, "error": str(exc)})
-            print(json.dumps({"command": "close-dlq", **_customer(cfg, config_name), "closed": closed, "failed": failed}))
+            print(encode({"command": args.command, **_customer(cfg, config_name), ("closed" if args.command == "close-dlq" else "reopened"): closed, "failed": failed}))
             return 0 if not failed else 2
 
         if args.command == "eval":
             report = eval_run(cfg, env, config_name, logger=logger)
-            print(json.dumps(report))
+            print(encode(report))
             return 0 if report.get("passed") else 1
 
         if args.command == "daemon":
-            logger.info("starting daemon", extra={"event": "daemon.start", **_customer(cfg, config_name), "write_back": not args.no_write_back})
+            logger.info("starting daemon", extra={"event": "daemon.start", **_customer(cfg, config_name), "write_back": args.write_back})
             metrics_server = None
             metrics_store = None
             try:
@@ -218,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_daemon(
                     cfg.customer_id,
                     args.config_dir,
-                    write_back=not args.no_write_back,
+                    write_back=args.write_back,
                     run_now=args.run_now,
                     logger=logger,
                 )
@@ -231,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     except Exception as exc:  # noqa: BLE001
         logger.exception("command failed", extra={"event": "cli.error", "command": args.command, "error": str(exc)})
-        print(json.dumps({"error": str(exc), "command": args.command}), file=sys.stderr)
+        print(encode({"error": str(exc), "command": args.command}), file=sys.stderr)
         return 1
 
     return 0

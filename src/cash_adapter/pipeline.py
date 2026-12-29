@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+from contextlib import contextmanager, closing
+import fcntl
 import hashlib
 import json
 import logging
@@ -27,7 +30,7 @@ def _payment_from_row(row: Any) -> dict:
     return {
         "payment_id": row["payment_id"],
         "paid_at": row["paid_at"],
-        "amount_usd": float(row["amount_usd"]),
+        "amount_usd": Decimal(str(row["amount_usd"])),
         "payer_name": row["payer_name"],
         "invoice_number": row["invoice_number"] or "",
         "payment_method": row["payment_method"] or "",
@@ -67,7 +70,7 @@ def _leftover_payment_from_row(row: Any) -> tuple[str, dict]:
     return source_payment_id, {
         "payment_id": source_payment_id,
         "paid_at": payload.get("paid_at", ""),
-        "amount_usd": float(payload.get("amount_usd", 0.0)),
+        "amount_usd": Decimal(str(payload.get("amount_usd", 0))),
         "payer_name": payload.get("payer_name", ""),
         "invoice_number": payload.get("invoice_number", "") or "",
         "payment_method": payload.get("payment_method", "") or "",
@@ -78,7 +81,7 @@ def _leftover_payment_from_row(row: Any) -> tuple[str, dict]:
 RAW_PAYMENTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_payments (
     paid_at TEXT NOT NULL,
-    amount_usd REAL NOT NULL,
+    amount_usd TEXT NOT NULL,
     payer_name TEXT NOT NULL,
     invoice_number TEXT,
     notes TEXT,
@@ -140,7 +143,7 @@ def ingest_files(
                 continue
             record["payment_id"] = make_payment_id(cfg.customer_id, record)
             raw_rows.append((
-                record["paid_at"], float(record["amount_usd"]), record["payer_name"],
+                record["paid_at"], str(record["amount_usd"]), record["payer_name"],
                 record["invoice_number"], record["notes"], record["payment_method"], raw.name, row_number,
             ))
             outcome = store.insert_payment(cfg.customer_id, record, raw.name)
@@ -161,8 +164,37 @@ def ingest_files(
 
 
 # ---------------------------------------------------------------------- match
+def check_allocation(received: Decimal, result: Any) -> None:
+    amounts = [Decimal(str(a.amount_applied)) for a in result.allocations]
+    remaining = Decimal(str(result.leftover))
+    if (not amounts or min(amounts) <= 0 or remaining < 0
+            or sum(amounts) + remaining != received):
+        raise ValueError("Payment conservation failed")
+
+
+@contextmanager
+def ledger_lock(db_path):
+    """Serialize snapshot, allocation and posting for one local SQLite ledger."""
+    if str(db_path) == ":memory:":
+        yield
+        return
+    path = Path(db_path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -> dict:
+    with ledger_lock(store.path):
+        return _match_payments(cfg, store, erp, logger)
+
+
+def _match_payments(cfg, store, erp, logger):
     invoices = erp.get_open_invoices(cfg.customer_id)
+    reserved = store.reserved_amounts(cfg.customer_id)
+    invoices = [replace(i, balance_due=max(Decimal(0), Decimal(str(i.balance_due))
+                                           - reserved.get(i.invoice_number, 0))) for i in invoices]
     engine = MatchingEngine(cfg, invoices)
     pending = store.pending_payments(cfg.customer_id)
     prior_leftovers = [
@@ -189,11 +221,12 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
         result = engine.match(payment)
         summary["attempted"] += 1
         if result.matched:
-            store.mark_matched(cfg.customer_id, payment["payment_id"], result)
+            check_allocation(payment["amount_usd"], result)
             summary["matched"] += 1
             summary["by_strategy"][result.strategy] = summary["by_strategy"].get(result.strategy, 0) + 1
             summary["matched_payments"].append(_match_entry(payment, result))
             logger.info("payment matched", extra={"event": "match.matched", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "invoice_number": result.invoice_number, "strategy": result.strategy, "confidence": result.confidence})
+            leftover_row = None
             if result.leftover > 0:
                 leftover_id = f"{payment['payment_id']}:leftover"
                 action = cfg.matching_rules.leftover_action
@@ -208,7 +241,7 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
                     action=action,
                     source_payment_id=payment["payment_id"],
                 )
-                store.record_leftover(cfg.customer_id, leftover_id, row["source_file"], json.dumps(leftover_payload), reason)
+                leftover_row = (cfg.customer_id, leftover_id, row["source_file"], json.dumps(leftover_payload, default=str), reason)
                 summary["leftovers"] += 1
                 summary["leftover_payments"].append({
                     "payment_id": leftover_id,
@@ -224,12 +257,13 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
                     "attempts": 1,
                 })
                 logger.warning("leftover amount routed", extra={"event": "match.leftover", "customer_id": cfg.customer_id, "payment_id": payment["payment_id"], "leftover_payment_id": leftover_id, "amount_usd": result.leftover, "action": action})
+            store.mark_matched(cfg.customer_id, payment["payment_id"], result, leftover_row=leftover_row)
         else:
             dlq_status, attempts = store.mark_unmatched(
                 cfg.customer_id,
                 payment["payment_id"],
                 row["source_file"],
-                json.dumps(payment),
+                json.dumps(dict(payment, candidates=getattr(result, "candidates", [])), default=str),
                 result.reason,
                 cfg.matching_rules.max_match_attempts,
             )
@@ -259,9 +293,15 @@ def match_payments(cfg: Any, store: Storage, erp: Any, logger: logging.Logger) -
             except (ValueError, TypeError, AttributeError) as exc:
                 logger.error("cannot read leftover DLQ payload", extra={"event": "match.leftover_retry_error", "customer_id": cfg.customer_id, "leftover_payment_id": row["payment_id"], "error": str(exc)})
                 continue
-            result = retry_engine.match(leftover_payment)
+            # Old references identify the already allocated invoices, not the residual.
+            trial = MatchingEngine(retry_cfg, retry_engine.open_invoices())
+            result = trial.match(dict(leftover_payment, invoice_number="", notes=""))
+            if result.matched and result.leftover:
+                result = replace(result, matched=False, reason="residual requires full allocation")
             summary["leftovers_retried"] += 1
             if result.matched:
+                check_allocation(leftover_payment["amount_usd"], result)
+                retry_engine = trial
                 store.mark_leftover_recovered(cfg.customer_id, row["payment_id"], source_payment_id, result)
                 summary["matched"] += 1
                 summary["leftovers_recovered"] += 1
@@ -296,7 +336,7 @@ class _DryRunERP:
         customer_id: str,
         payment_id: str,
         invoice_number: str,
-        amount: float,
+        amount: Decimal,
         paid_at: Optional[str] = None,
     ) -> dict:
         self._planned["invoice_write_backs"].append({
@@ -354,7 +394,7 @@ def write_back_matched(cfg: Any, store: Storage, erp: Any, logger: logging.Logge
                 cfg.customer_id,
                 payment_id,
                 invoice_number,
-                float(match["amount_applied"]),
+                Decimal(str(match["amount_applied"])),
                 match["paid_at"],
             )
             store.record_writeback(
@@ -403,7 +443,7 @@ def route_unmatched(
             "kind": "leftover",
             "payer_name": payload.get("payer_name", ""),
             "paid_at": payload.get("paid_at", ""),
-            "amount_usd": float(payload.get("amount_usd", 0.0)),
+            "amount_usd": Decimal(str(payload.get("amount_usd", 0))),
             "invoice_number": payload.get("invoice_number", ""),
             "reason": row["reason"],
             "action": "exception",
@@ -429,7 +469,7 @@ def route_unmatched(
                 continue
         if not routed_to:
             routed_to.append("local_only")
-        store.record_exception(exception_id, cfg.customer_id, item["payment_id"], json.dumps(payload), ",".join(routed_to))
+        store.record_exception(exception_id, cfg.customer_id, item["payment_id"], json.dumps(payload, default=str), ",".join(routed_to))
         created_items.append(item)
         logger.warning("exception record created", extra={"event": "exception.created", "customer_id": cfg.customer_id, "exception_id": exception_id, "payment_id": item["payment_id"], "routed_to": routed_to})
 
@@ -492,7 +532,22 @@ def resolve_recovered_exceptions(
 
 
 # ------------------------------------------------------------------ reconcile
-def reconcile(
+def reconcile(cfg, env, config_name, **kwargs):
+    store = kwargs.get("store")
+    path = store.path if store is not None else env.get("DB_PATH", "data/adapter.sqlite")
+    with ledger_lock(path):
+        # Opening Storage upgrades old schemas. Preview must migrate a private copy only.
+        if kwargs.get("dry_run") and store is None and Path(path).is_file():
+            with tempfile.TemporaryDirectory() as temp:
+                copy = Path(temp) / "baseline.sqlite"
+                uri = Path(path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(copy)) as dest:
+                    source.backup(dest)
+                return _reconcile(cfg, dict(env, DB_PATH=str(copy)), config_name, **kwargs)
+        return _reconcile(cfg, env, config_name, **kwargs)
+
+
+def _reconcile(
     cfg: Any,
     env: Mapping[str, str],
     config_name: str,
@@ -542,7 +597,7 @@ def reconcile(
         if files is None:
             files = fetch_files(cfg, env)
         ingest_summary = ingest_files(cfg, work_store, files, logger)
-        match_summary = match_payments(cfg, work_store, work_erp, logger)
+        match_summary = _match_payments(cfg, work_store, work_erp, logger)
 
         write_back_summary: dict[str, Any] = {
             "enabled": effective_write_back,
@@ -615,7 +670,7 @@ def reconcile(
                 matched=match_summary["matched"],
                 unmatched=match_summary["unmatched"],
                 write_back_failures=failure_count,
-                status="ok",
+                status="partial_failure" if failure_count else "ok",
             )
 
         reports_dir = Path(env.get("REPORTS_DIR", "reports"))
@@ -623,9 +678,9 @@ def reconcile(
         stamp = run_at.replace(":", "").replace("-", "")
         prefix = "reconciliation_dry_run" if dry_run else "reconciliation"
         report_path = reports_dir / f"{prefix}_{config_name}_{stamp}.json"
-        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         if not dry_run:
-            (reports_dir / f"latest_{config_name}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            (reports_dir / f"latest_{config_name}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         report["report_path"] = str(report_path)
         if dry_run:
             logger.info(
@@ -646,15 +701,15 @@ def reconcile(
             work_store.close()
             if temp_dir is not None:
                 temp_dir.cleanup()
-            if store is None:
-                live_store.close()
+        if store is None:
+            live_store.close()
 
 
 # ----------------------------------------------------------------------- eval
 def _write_json(path: os.PathLike | str, payload: dict) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    target.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return target
 
 
@@ -730,6 +785,9 @@ def eval_run(
         "pass": duplicate_pass,
     }
 
+    reference_path = fixture_dir / "allocations.json"
+    financial_labels = json.loads(reference_path.read_text()) if reference_path.exists() else {}
+    correct_amounts = correct_residuals = violations = 0
     # Gate 3: match accuracy against the manually matched labels.
     with tempfile.TemporaryDirectory() as tmp:
         client = MockNetSuiteClient(Path(tmp) / "mock_netsuite.json", REPO_ROOT / "src" / "mock_netsuite" / "data.json")
@@ -740,6 +798,14 @@ def eval_run(
             result = engine.match(record)
             predicted = result.invoice_number if result.matched else None
             case_id = record["case_id"]
+            allocations = {a.invoice_number: Decimal(str(a.amount_applied)) for a in result.allocations}
+            residual = Decimal(str(result.leftover)) if result.matched else record["amount_usd"]
+            if sum(allocations.values()) + residual != record["amount_usd"]:
+                violations += 1
+            if case_id in financial_labels:
+                expected_amounts = {k: Decimal(v) for k, v in financial_labels[case_id].items()}
+                correct_amounts += allocations == expected_amounts
+                correct_residuals += residual == record["amount_usd"] - sum(expected_amounts.values())
             if case_id not in labels:
                 cases.append({"case_id": case_id, "labelled": False, "predicted": predicted, "strategy": result.strategy})
                 continue
@@ -763,6 +829,8 @@ def eval_run(
             cases.append({
                 "case_id": case_id,
                 "labelled": True,
+                "allocations": allocations,
+                "unapplied": residual,
                 "expected": expected,
                 "predicted": predicted,
                 "strategy": result.strategy,
@@ -789,7 +857,18 @@ def eval_run(
         "cases": cases,
     }
 
+    covered = (total_rows > 0 and len(labels) == total_rows and
+               set(labels) == set(financial_labels) == {r["case_id"] for r in valid_records})
+    report["financial"] = {
+        "allocation_accuracy": correct_amounts / max(total_rows, 1),
+        "unapplied_accuracy": correct_residuals / max(total_rows, 1),
+        "conservation_violations": violations,
+        "false_match_rate": fp / max(tp + fp, 1),
+        "complete_labels": covered,
+    }
     gates = [
+        {"name": "financial_accuracy", "threshold": 1, "actual": min(correct_amounts, correct_residuals) / max(total_rows, 1),
+         "pass": covered and violations == 0 and correct_amounts == correct_residuals == total_rows},
         {"name": "schema_validity", "threshold": 1.0, "actual": round(valid_count / total_rows, 4) if total_rows else 0.0, "pass": schema_pass},
         {"name": "duplicate_recall", "threshold": 1.0, "actual": round(pass2["duplicates"] / expected_duplicates, 4) if expected_duplicates else 0.0, "pass": duplicate_pass},
         {"name": "match_precision", "threshold": min_precision, "actual": round(precision, 4), "pass": precision >= min_precision},

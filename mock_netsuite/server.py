@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sys
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -29,7 +30,7 @@ for entry in (str(SRC), str(ROOT)):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-from mock_netsuite.netsuite_client import MockNetSuiteClient, MockNetSuiteError  # noqa: E402
+from mock_netsuite.netsuite_client import InvalidPayment, MockNetSuiteClient, MockNetSuiteError  # noqa: E402
 
 logger = logging.getLogger("cash_adapter.mock_netsuite")
 
@@ -55,7 +56,12 @@ class MockNetSuiteHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         if not raw:
             return {}
-        return json.loads(raw.decode("utf-8"))
+        if self.headers.get_content_type() == "application/x-www-form-urlencoded":
+            return {key: values[0] for key, values in parse_qs(raw.decode()).items()}
+        body = json.loads(raw, parse_float=Decimal)
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object")
+        return body
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -103,6 +109,9 @@ class MockNetSuiteHandler(BaseHTTPRequestHandler):
                     body.get("paid_at"),
                     idempotency_key=self.headers.get("Idempotency-Key") or body.get("idempotency_key"),
                 )
+            except InvalidPayment as exc:
+                _send(self, 400, {"error": str(exc)})
+                return
             except MockNetSuiteError as exc:
                 _send(self, 404, {"error": str(exc)})
                 return

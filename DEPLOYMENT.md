@@ -48,10 +48,9 @@ Copy `.env.example` to `.env` and fill it. `.env` is git-ignored.
 | `METRICS_HOST` | no (`127.0.0.1`; image `0.0.0.0`) | daemon | bind address for `/health` and `/metrics` |
 | `METRICS_PORT` | no (`9090`) | daemon, Dockerfile | port for `/health` and `/metrics` |
 
-`erp.py` picks the HTTP client only when `NETSUITE_MODE != mock`, `erp_type` is
-`netsuite`, and `NETSUITE_BASE_URL`, `NETSUITE_CLIENT_ID`,
-`NETSUITE_CLIENT_SECRET` are all set. Otherwise it uses the simulated client
-and logs `erp.client = netsuite-mock`.
+Use explicit `NETSUITE_MODE=mock` for demos. HTTP requires complete credentials; SAP is a simulated profile only. Read [migration precautions](docs/MIGRATION.md) before upgrading.
+
+
 
 ## 3. Deploy with Docker Compose
 
@@ -68,7 +67,7 @@ What happens:
    user `adapter` (uid 10001).
 2. `adapter` service mounts `./sample_data` read-only at `/data` and a named
    volume `adapter_state` at `/state` (SQLite, mock ERP store, reports).
-3. Command is `daemon --customer customer-a --run-now`: one reconcile with
+3. Command is `daemon --customer customer-a --run-now`: one reconcile without
    write-back at start, then on the customer's `sync_schedule` (daily 06:00 for
    Bishop Lifting). YAML is re-read on every cycle, so config edits apply
    without a restart. The container uses UTC, so schedule times are UTC.

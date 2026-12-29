@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Mapping, Optional
 
 from mock_netsuite.netsuite_client import MockNetSuiteClient as SeededMockNetSuiteClient
+
+from mock_netsuite.netsuite_client import InvalidPayment, exact_money
 
 from .matching import OpenInvoice
 from .retry import TransientError, with_retry
@@ -18,6 +23,13 @@ DEFAULT_SEED = REPO_ROOT / "src" / "mock_netsuite" / "data.json"
 
 class ERPError(Exception):
     """Non-retryable ERP error (4xx other than 429, bad payload, etc.)."""
+
+
+def _money(value: Any, *, positive: bool = False) -> Decimal:
+    try:
+        return exact_money(value, positive=positive)
+    except InvalidPayment as exc:
+        raise ERPError(str(exc)) from exc
 
 
 def writeback_idempotency_key(customer_id: str, payment_id: str, invoice_number: str) -> str:
@@ -39,13 +51,13 @@ class MockNetSuiteClient:
                 invoice_id=str(inv.get("invoice_id", "")),
                 invoice_number=str(inv["invoice_number"]),
                 customer_name=str(inv.get("customer_name", "")),
-                balance_due=float(inv.get("balance_due", 0.0)),
+                balance_due=inv["balance_due"],
                 currency=str(inv.get("currency", "USD")),
             )
             for inv in self.backend.get_open_invoices(customer_id)
         ]
 
-    def apply_payment(self, customer_id: str, payment_id: str, invoice_number: str, amount: float, paid_at: Optional[str] = None) -> dict:
+    def apply_payment(self, customer_id: str, payment_id: str, invoice_number: str, amount: Decimal, paid_at: Optional[str] = None) -> dict:
         return self.backend.apply_payment(customer_id, payment_id, invoice_number, amount, paid_at)
 
     def create_exception(self, customer_id: str, payload: dict) -> dict:
@@ -150,7 +162,7 @@ class NetSuiteHttpClient:
                 raise TransientError(f"NetSuite HTTP {response.status_code}", response.status_code)
             if response.status_code >= 400:
                 raise ERPError(f"NetSuite HTTP {response.status_code}: {response.text[:300]}")
-            return response.json()
+            return json.loads(response.text, parse_float=Decimal)
 
         def on_retry(attempt: int, delay: float, exc: BaseException) -> None:
             self.logger.warning(
@@ -167,13 +179,13 @@ class NetSuiteHttpClient:
                 invoice_id=str(inv.get("invoice_id", "")),
                 invoice_number=str(inv["invoice_number"]),
                 customer_name=str(inv.get("customer_name", "")),
-                balance_due=float(inv.get("balance_due", 0.0)),
+                balance_due=_money(inv.get("balance_due")),
                 currency=str(inv.get("currency", "USD")),
             )
             for inv in body.get("invoices", [])
         ]
 
-    def apply_payment(self, customer_id: str, payment_id: str, invoice_number: str, amount: float, paid_at: Optional[str] = None) -> dict:
+    def apply_payment(self, customer_id: str, payment_id: str, invoice_number: str, amount: Decimal, paid_at: Optional[str] = None) -> dict:
         key = writeback_idempotency_key(customer_id, payment_id, invoice_number)
         return self._request(
             "POST",
@@ -182,7 +194,7 @@ class NetSuiteHttpClient:
                 "customer_id": customer_id,
                 "payment_id": payment_id,
                 "invoice_number": invoice_number,
-                "amount": amount,
+                "amount": str(_money(amount, positive=True)),
                 "paid_at": paid_at,
                 "idempotency_key": key,
             },
@@ -190,6 +202,7 @@ class NetSuiteHttpClient:
         )
 
     def create_exception(self, customer_id: str, payload: dict) -> dict:
+        payload = json.loads(json.dumps(payload, default=str, allow_nan=False))
         return self._request("POST", "/exception", json_body={"customer_id": customer_id, "payload": payload})
 
     def resolve_exception(self, customer_id: str, exception_id: str, resolution: Optional[str] = None) -> dict:
@@ -201,21 +214,35 @@ class NetSuiteHttpClient:
 
 
 def build_erp_client(cfg: Any, env: Mapping[str, str], logger: Optional[logging.Logger] = None) -> Any:
-    """Pick the HTTP NetSuite client when credentials exist, else the local mock."""
+    """Only allow simulation in development without implicit HTTP configuration."""
     logger = logger or logging.getLogger("cash_adapter.erp")
-    mode = str(env.get("NETSUITE_MODE", "auto")).lower()
-    base_url = env.get("NETSUITE_BASE_URL")
-    client_id = env.get("NETSUITE_CLIENT_ID")
-    client_secret = env.get("NETSUITE_CLIENT_SECRET")
-    use_http = (
-        mode != "mock"
-        and cfg.erp_type == "netsuite"
-        and bool(base_url)
-        and bool(client_id)
-        and bool(client_secret)
-    )
-    if use_http:
-        token_url = env.get("NETSUITE_TOKEN_URL") or f"{str(base_url).rstrip('/')}/oauth/token"
+    if cfg.erp_type != "netsuite":
+        raise ERPError(f"Unsupported ERP type: {cfg.erp_type}")
+    mode = env.get("NETSUITE_MODE", "auto").strip().lower()
+    if mode not in {"mock", "auto", "http"}:
+        raise ERPError("NETSUITE_MODE must be auto, mock or http")
+    production = any(env.get(key, "").strip().lower() in {"production", "prod"}
+                     for key in ("APP_ENV", "CASH_ADAPTER_ENV"))
+    if production and mode == "mock":
+        raise ERPError("NETSUITE_MODE=mock is forbidden in production")
+    base_url = env.get("NETSUITE_BASE_URL", "").strip()
+    client_id = env.get("NETSUITE_CLIENT_ID", "").strip()
+    client_secret = env.get("NETSUITE_CLIENT_SECRET", "")
+    token_url = env.get("NETSUITE_TOKEN_URL", "").strip()
+    configured = any((base_url, client_id, client_secret.strip(), token_url))
+    if production or mode == "http" or configured:
+        if not all((base_url, client_id, client_secret.strip())):
+            raise ERPError("NetSuite HTTP requires NETSUITE_BASE_URL, NETSUITE_CLIENT_ID and NETSUITE_CLIENT_SECRET")
+        token_url = token_url or f"{base_url.rstrip('/')}/oauth/token"
+        for url in (base_url, token_url):
+            try:
+                parts = urlsplit(url)
+                valid = parts.hostname and parts.username is None and parts.port != 0
+            except ValueError:
+                raise ERPError("Invalid NetSuite endpoint") from None
+            if not valid or parts.scheme not in ({"https"} if production else {"https", "http"}):
+                raise ERPError("Invalid NetSuite endpoint; production requires HTTPS")
+    if mode != "mock" and configured:
         logger.info("using NetSuite HTTP client", extra={"event": "erp.client", "client": "netsuite-http", "customer_id": cfg.customer_id})
         return NetSuiteHttpClient(
             base_url=str(base_url),

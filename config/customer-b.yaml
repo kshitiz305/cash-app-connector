@@ -13,11 +13,14 @@ matching_rules:
     - exact_invoice_reference
     - fuzzy_customer_amount
   fuzzy_name_threshold: 0.9
+  minimum_score_gap: 0.05           # ties always require review
   max_match_attempts: 2
   allow_multi_invoice: true          # several refs in InvoiceRef can settle several invoices
-  leftover_action: dlq               # leftover above tolerance stays in the DLQ
+  leftover_action: dlq               # any leftover stays in the DLQ
   remittance_patterns: []          # this customer does not use remittance regexes
 field_mappings:
+  Currency: currency
+  TransactionID: transaction_id
   PaymentDate: paid_at
   Amount: amount_usd
   Payer: payer_name

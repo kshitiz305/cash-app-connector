@@ -4,6 +4,10 @@ realm_id: "{{NETSUITE_REALM_ID}}"
 sftp_host: "{{SFTP_HOST}}"
 sftp_directory: "/inbound/payments/"
 file_pattern: "payment_*.csv"
+approval_policy:
+  enabled: false                  # legacy demo CLI; AR_REQUIRE_REVIEW=1 always requires review
+  auto_exact_below_usd: 0         # zero disables automatic approval
+  dual_approval_at_usd: 10000
 matching_rules:
   payer_aliases:                    # full names; only valid with a reference
     "BLP Holdings LLC": "Bishop Lifting Products"

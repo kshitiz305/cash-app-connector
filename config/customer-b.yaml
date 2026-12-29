@@ -7,6 +7,10 @@ account_id: "{{SAP_ACCOUNT_ID}}"
 sftp_host: "{{SFTP_HOST}}"
 sftp_directory: "/outbound/remittance/"
 file_pattern: "payment_*.xlsx"
+approval_policy:
+  enabled: false                  # legacy demo CLI; AR_REQUIRE_REVIEW=1 always requires review
+  auto_exact_below_usd: 0         # zero disables automatic approval
+  dual_approval_at_usd: 10000
 matching_rules:
   tolerance_pct: 0.5
   enabled_strategies:

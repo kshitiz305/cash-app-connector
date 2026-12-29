@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Ledgerline · Cash application</title
+  ><link rel="stylesheet" href="/app.css" />
+  <header>
+    <b>◩ Ledgerline</b><span>Cash application &nbsp; / &nbsp; USD sandbox</span
+    ><button id="logout" hidden>Sign out</button>
+  </header>
+  <main>
+    <form id="login">
+      <h1>Review payments</h1>
+      <label
+        >Reviewer token <input required type="password" id="token"
+      /></label>
+      <button class="primary">Sign in</button>
+    </form>
+    <div id="work"></div>
+    <p id="message" role="status"></p>
+  </main>
+  <script src="/app.js"></script>
+</html>
